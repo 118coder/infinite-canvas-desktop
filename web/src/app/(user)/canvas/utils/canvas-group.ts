@@ -14,7 +14,26 @@ export function getNodeBounds(nodes: CanvasNodeData[]) {
     );
 }
 
-export function findGroupDropTarget(movedIds: Set<string>, nodes: CanvasNodeData[]) {
+// 只向下展开被拖动的组，不把单独拖出的成员强行绑回父组。
+export function withDescendants(nodes: CanvasNodeData[], selected: ReadonlySet<string>) {
+    const children = new Map<string, string[]>();
+    for (const node of nodes) {
+        if (node.metadata?.batchChildIds?.length) children.set(node.id, [...(children.get(node.id) || []), ...node.metadata.batchChildIds]);
+        if (!node.metadata?.groupId && !node.metadata?.batchRootId) continue;
+        for (const id of [node.metadata.groupId, node.metadata.batchRootId]) {
+            if (!id) continue;
+            const list = children.get(id);
+            if (list) list.push(node.id);
+            else children.set(id, [node.id]);
+        }
+    }
+    const ids = new Set(selected);
+    // Set 的迭代器也会访问刚追加的成员，天然去重并截断循环。
+    for (const id of ids) for (const child of children.get(id) || []) ids.add(child);
+    return ids;
+}
+
+export function findGroupDropTarget(movedIds: Pick<Set<string>, "has">, nodes: CanvasNodeData[]) {
     if (nodes.some((node) => movedIds.has(node.id) && node.type === CanvasNodeType.Group)) return null;
 
     const movingNodes = nodes.filter((node) => movedIds.has(node.id) && node.type !== CanvasNodeType.Group);
@@ -28,7 +47,7 @@ export function findGroupDropTarget(movedIds: Set<string>, nodes: CanvasNodeData
     }) || null;
 }
 
-export function snapNodesIntoGroup(movedIds: Set<string>, nodes: CanvasNodeData[], group: CanvasNodeData) {
+export function snapNodesIntoGroup(movedIds: Pick<Set<string>, "has">, nodes: CanvasNodeData[], group: CanvasNodeData) {
     const movingNodes = nodes.filter((node) => movedIds.has(node.id) && node.type !== CanvasNodeType.Group);
     if (!movingNodes.length) return nodes;
 
@@ -50,8 +69,8 @@ export function snapNodesIntoGroup(movedIds: Set<string>, nodes: CanvasNodeData[
     });
 }
 
-export function findContainingGroupId(node: CanvasNodeData, nodes: CanvasNodeData[]) {
+export function findContainingGroupId(node: CanvasNodeData, groupsFrontToBack: CanvasNodeData[]) {
     const centerX = node.position.x + node.width / 2;
     const centerY = node.position.y + node.height / 2;
-    return [...nodes].reverse().find((group) => group.type === CanvasNodeType.Group && centerX >= group.position.x && centerX <= group.position.x + group.width && centerY >= group.position.y && centerY <= group.position.y + group.height)?.id;
+    return groupsFrontToBack.find((group) => centerX >= group.position.x && centerX <= group.position.x + group.width && centerY >= group.position.y && centerY <= group.position.y + group.height)?.id;
 }

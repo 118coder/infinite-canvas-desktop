@@ -27,6 +27,7 @@
 
 ## 项目进度
 
+- [交接：画布整理与交互 50 项、实测及验收入口](progress/handoff-canvas-layout-interactions.md)
 - [待测试](progress/pending-test.md)
 - [TODO](progress/todo.md)
 - [交接：百张 8K 图片的打开、解码与缩放实测](progress/handoff-canvas-8k.md)

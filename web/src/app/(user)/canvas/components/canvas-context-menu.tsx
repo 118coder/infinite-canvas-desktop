@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import { BetweenHorizontalStart, Boxes, Copy, CopyPlus, Download, Eye, EyeOff, GalleryHorizontal, GalleryHorizontalEnd, Grid2x2, Image as ImageIcon, Maximize, Music2, Network, Save, SquareSplitHorizontal, Trash2, Type, Ungroup, Upload, Video } from "lucide-react";
+import { BetweenHorizontalStart, Boxes, Copy, CopyPlus, Download, Eye, EyeOff, GalleryHorizontal, GalleryHorizontalEnd, Grid2x2, Image as ImageIcon, Images, Maximize, Scan, Music2, Network, Save, SquareSplitHorizontal, Trash2, Type, Ungroup, Upload, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -30,10 +30,11 @@ export function CanvasContextMenu({
     onClose,
     onCanvasCreate,
     onCanvasUpload,
-    onSelectAll,
+    onSelectVisible,
+    onFitSelection,
     onFitView,
     onAutoLayout,
-    onGridLayout,
+    onOpenLayout,
     hiddenCount,
     onShowHidden,
     onPaste,
@@ -44,15 +45,34 @@ export function CanvasContextMenu({
     onClose: () => void;
     onCanvasCreate: (type: "image" | "text" | "video" | "audio", position: { x: number; y: number }) => void;
     onCanvasUpload: (position: { x: number; y: number }) => void;
-    onSelectAll: () => void;
+    onSelectVisible: (mode: "all" | "images" | "invert") => void;
+    onFitSelection: () => void;
     onFitView: () => void;
     onAutoLayout: () => void;
-    onGridLayout: () => void;
+    onOpenLayout: () => void;
     hiddenCount: number;
     onShowHidden: () => void;
     onPaste: () => void;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+
+    const menuRef = useRef<HTMLDivElement>(null);
+    useLayoutEffect(() => {
+        const element = menuRef.current;
+        if (!element) return;
+        const place = () => {
+            element.style.left = Math.max(8, Math.min(menu.x, window.innerWidth - element.offsetWidth - 8)) + "px";
+            element.style.top = Math.max(8, Math.min(menu.y, window.innerHeight - element.offsetHeight - 8)) + "px";
+        };
+        place();
+        const observer = new ResizeObserver(place);
+        observer.observe(element);
+        window.addEventListener("resize", place);
+        return () => {
+            observer.disconnect();
+            window.removeEventListener("resize", place);
+        };
+    }, [menu.x, menu.y]);
 
     useEffect(() => {
         const close = (event: PointerEvent) => {
@@ -60,17 +80,35 @@ export function CanvasContextMenu({
             if (target instanceof Element && target.closest(".ant-popover")) return;
             onClose();
         };
+        const escape = (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || event.isComposing) return;
+            event.preventDefault();
+            onClose();
+        };
+        window.addEventListener("keydown", escape, true);
         window.addEventListener("pointerdown", close);
-        return () => window.removeEventListener("pointerdown", close);
+        return () => {
+            window.removeEventListener("keydown", escape, true);
+            window.removeEventListener("pointerdown", close);
+        };
     }, [onClose]);
 
     return (
         <div
-            className="fixed z-[80] min-w-44 overflow-hidden rounded-xl border py-1 shadow-2xl"
+            ref={menuRef}
+            data-canvas-no-zoom
+            className="thin-scrollbar fixed z-[80] max-h-[calc(100dvh-16px)] min-w-44 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-xl border py-1 shadow-2xl"
             style={{ left: menu.x, top: menu.y, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()}
         >
-            {menu.type === "node" ? <NodeMenuItems canCaptureVideoFrame={canCaptureVideoFrame} actions={nodeActions} /> : null}
+            {menu.type === "node" ? (
+                <>
+                    <MenuButton icon={<Grid2x2 className="size-4" />} label="整理选区与对齐" onClick={onOpenLayout} />
+                    <MenuButton icon={<Scan className="size-4" />} label="适应选中节点" onClick={onFitSelection} />
+                    <Divider />
+                    <NodeMenuItems canCaptureVideoFrame={canCaptureVideoFrame} actions={nodeActions} />
+                </>
+            ) : null}
             {menu.type === "connection" ? <MenuButton icon={<Trash2 className="size-4" />} label="删除连线" onClick={nodeActions.onDelete} danger /> : null}
             {menu.type === "canvas" ? (
                 <>
@@ -81,9 +119,12 @@ export function CanvasContextMenu({
                     <MenuButton icon={<Upload className="size-4" />} label="上传文件" onClick={() => onCanvasUpload({ x: menu.worldX, y: menu.worldY })} />
                     <Divider />
                     <MenuButton icon={<Copy className="size-4" />} label="粘贴节点" onClick={onPaste} />
-                    <MenuButton icon={<SquareSplitHorizontal className="size-4" />} label="全选节点" onClick={onSelectAll} />
-                    <MenuButton icon={<Network className="size-4" />} label="整理节点布局" onClick={onAutoLayout} />
-                    <MenuButton icon={<Grid2x2 className="size-4" />} label="网格排版（图片多更清爽）" onClick={onGridLayout} />
+                    <MenuButton icon={<SquareSplitHorizontal className="size-4" />} label="全选可见节点" onClick={() => onSelectVisible("all")} />
+                    <MenuButton icon={<Images className="size-4" />} label="只选图片" onClick={() => onSelectVisible("images")} />
+                    <MenuButton icon={<Scan className="size-4" />} label="反选可见节点" onClick={() => onSelectVisible("invert")} />
+                    <Divider />
+                    <MenuButton icon={<Network className="size-4" />} label="智能整理" onClick={onAutoLayout} />
+                    <MenuButton icon={<Grid2x2 className="size-4" />} label="排版预览与对齐" onClick={onOpenLayout} />
                     <MenuButton icon={<Maximize className="size-4" />} label="适应全部节点" onClick={onFitView} />
                     {hiddenCount ? <MenuButton icon={<Eye className="size-4" />} label={`显示隐藏的图片（${hiddenCount}）`} onClick={onShowHidden} /> : null}
                 </>

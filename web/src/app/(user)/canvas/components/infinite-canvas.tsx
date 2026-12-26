@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { ViewportTransform } from "../types";
+import { canvasKeyBlocked } from "../utils/canvas-shortcuts";
 import type { CanvasAlignmentGuides } from "../utils/canvas-alignment";
 import { useCommittedViewport, viewportStore } from "../stores/use-viewport-store";
 
@@ -278,29 +279,25 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
     });
 
     useEffect(() => {
-        const isEditableTarget = (event: KeyboardEvent) => {
-            const target = event.target instanceof Element ? event.target : null;
-            return event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || Boolean(target?.closest("[contenteditable='true']"));
-        };
         const handleKeyDown = (event: KeyboardEvent) => {
             // 单独按 Alt 在 Windows 上会激活窗口菜单并抢走焦点，导致后续 Alt+点击收不到事件。
             // 画布里 Alt 只用于"加参考"，这里直接吃掉它的默认行为。
-            if (event.key === "Alt" && !isEditableTarget(event)) {
+            if (event.key === "Alt" && !canvasKeyBlocked(event)) {
                 event.preventDefault();
                 return;
             }
             if (event.code !== "Space") return;
-            if (isEditableTarget(event)) return;
+            if (canvasKeyBlocked(event)) return;
             event.preventDefault();
             setIsSpacePressed(true);
         };
         const handleKeyUp = (event: KeyboardEvent) => {
-            if (event.key === "Alt" && !isEditableTarget(event)) {
+            if (event.key === "Alt" && !canvasKeyBlocked(event)) {
                 event.preventDefault();
                 return;
             }
             if (event.code !== "Space") return;
-            if (!isEditableTarget(event)) event.preventDefault();
+            if (!canvasKeyBlocked(event)) event.preventDefault();
             setIsSpacePressed(false);
         };
         const onBlur = () => handlersRef.current.blur();
