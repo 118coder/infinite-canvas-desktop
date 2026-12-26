@@ -1,140 +1,107 @@
-import type { CanvasConnection, CanvasNodeData, Position } from "../types";
+import type { Position } from "../types";
 
-/**
- * 密集图片场景的"网格排版"：与按拓扑分层的整理布局互补。
- * 拓扑整理在大量图片指向同一节点时会堆成一条很长的竖列、连线全部交叉；
- * 这里把每个顶层单元（组框连同成员、图片组连同子图）当作一个方块，
- * 按连线层级排序后压成接近 16:9 的网格，行列尺寸取单元实际包围盒，
- * 因此不会重叠，整体包围盒中心保持不变，视口不会跑飞。
- * 只计算位置，不改动节点数据本身。
- */
+type Size = { width: number; height: number };
+export type PackMode = "smart" | "grid" | "masonry" | "row" | "column";
 
-type LayoutUnit = {
-    key: string;
-    nodeIds: string[];
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-};
-
-const GAP = 110;
-const TARGET_ASPECT = 1.7;
-
-function boundsOf(items: { x: number; y: number; width: number; height: number }[]) {
-    return items.reduce(
-        (bounds, item) => ({ left: Math.min(bounds.left, item.x), top: Math.min(bounds.top, item.y), right: Math.max(bounds.right, item.x + item.width), bottom: Math.max(bounds.bottom, item.y + item.height) }),
-        { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity },
-    );
+// 每列的左边界（或每行的上边界），原地做一次前缀和。
+export function offsets(sizes: number[], gap: number) {
+    let total = 0;
+    const starts = sizes.map((size) => {
+        const start = total;
+        total += size + gap;
+        return start;
+    });
+    return { starts, total: Math.max(0, total - gap) };
 }
 
-export function computeGridLayout(nodes: CanvasNodeData[], connections: CanvasConnection[]): Map<string, Position> {
-    const result = new Map<string, Position>();
-    if (!nodes.length) return result;
+// 只试估算值附近的少量列数；不再为 N 个候选各扫描 N 个节点。
+function columnChoices(items: Size[], gap: number, aspect: number, columns: number) {
+    const count = items.length;
+    if (columns > 0) return [Math.min(count, Math.max(1, Math.round(columns)))];
+    if (count <= 12) return items.map((_, i) => i + 1);
+    let width = 0, height = 0;
+    for (const item of items) {
+        width += item.width + gap;
+        height += item.height + gap;
+    }
+    const estimate = Math.sqrt(count * aspect * height / Math.max(1, width));
+    const candidates = [estimate * 0.65, estimate * 0.82, estimate * 1.2, estimate * 1.5, estimate - 2, estimate - 1, estimate, estimate + 1, estimate + 2];
+    return new Set(candidates.map((n) => Math.min(count, Math.max(1, Math.round(n)))));
+}
 
-    const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const memberIdsByRoot = new Map<string, string[]>();
-    nodes.forEach((node) => {
-        const rootId = node.metadata?.groupId || node.metadata?.batchRootId;
-        if (!rootId || !nodeById.has(rootId)) return;
-        memberIdsByRoot.set(rootId, [...(memberIdsByRoot.get(rootId) || []), node.id]);
+function measureGrid(items: Size[], columns: number, gap: number) {
+    const widths = Array<number>(columns).fill(0);
+    const heights = Array<number>(Math.ceil(items.length / columns)).fill(0);
+    items.forEach((item, i) => {
+        const col = i % columns, row = Math.floor(i / columns);
+        widths[col] = Math.max(widths[col], item.width);
+        heights[row] = Math.max(heights[row], item.height);
     });
-
-    const units: LayoutUnit[] = [];
-    const unitKeyByNodeId = new Map<string, string>();
-    nodes.forEach((node) => {
-        // 子成员跟随所属单元整体移动，不单独占位
-        if ((node.metadata?.groupId && nodeById.has(node.metadata.groupId)) || (node.metadata?.batchRootId && nodeById.has(node.metadata.batchRootId))) return;
-        const nodeIds = [node.id, ...(memberIdsByRoot.get(node.id) || []).filter((id) => id !== node.id)];
-        nodeIds.forEach((id) => unitKeyByNodeId.set(id, node.id));
-        const bounds = boundsOf(nodeIds.map((id) => {
-            const member = nodeById.get(id)!;
-            return { x: member.position.x, y: member.position.y, width: member.width, height: member.height };
-        }));
-        units.push({ key: node.id, nodeIds, x: bounds.left, y: bounds.top, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top });
-    });
-
-    // 层级：取最长入边路径，成环时按 0 处理，保证上游靠左、下游靠右
-    const links = new Map<string, string[]>();
-    connections.forEach((connection) => {
-        const from = unitKeyByNodeId.get(connection.fromNodeId);
-        const to = unitKeyByNodeId.get(connection.toNodeId);
-        if (!from || !to || from === to) return;
-        links.set(from, [...(links.get(from) || []), to]);
-    });
-    const incoming = new Map<string, string[]>();
-    links.forEach((targets, from) => targets.forEach((to) => incoming.set(to, [...(incoming.get(to) || []), from])));
-    const layers = new Map<string, number>();
-    const visiting = new Set<string>();
-    const layerOf = (key: string): number => {
-        const cached = layers.get(key);
-        if (cached !== undefined) return cached;
-        if (visiting.has(key)) return 0;
-        visiting.add(key);
-        const layer = (incoming.get(key) || []).reduce((max, from) => Math.max(max, layerOf(from) + 1), 0);
-        visiting.delete(key);
-        layers.set(key, layer);
-        return layer;
+    const x = offsets(widths, gap), y = offsets(heights, gap);
+    return {
+        width: x.total, height: y.total, columns, mode: "grid" as const,
+        positions: () => items.map((item, i) => {
+            const col = i % columns, row = Math.floor(i / columns);
+            return { x: x.starts[col] + (widths[col] - item.width) / 2, y: y.starts[row] + (heights[row] - item.height) / 2 };
+        }),
     };
-    units.forEach((unit) => layerOf(unit.key));
-    units.sort((a, b) => (layers.get(a.key)! - layers.get(b.key)!) || a.y - b.y || a.x - b.x);
+}
 
-    // 选列数：让网格宽高比尽量接近 16:9，同时按每列/每行的最大单元留出空间
-    let bestColumns = 1;
+// 用列底高度最小堆找到下一张图的位置，等高时优先左列。最后按每列实际最宽图定横坐标。
+function measureMasonry(items: Size[], columns: number, gap: number) {
+    const widths = Array<number>(columns).fill(0);
+    const heights = Array<number>(columns).fill(0);
+    const heap = Array.from({ length: columns }, (_, i) => i);
+    const before = (a: number, b: number) => heights[a] < heights[b] || (heights[a] === heights[b] && a < b);
+    const assigned = new Uint32Array(items.length);
+    const tops = new Float64Array(items.length);
+    let height = 0;
+    items.forEach((item, i) => {
+        const col = heap[0];
+        assigned[i] = col;
+        tops[i] = heights[col];
+        widths[col] = Math.max(widths[col], item.width);
+        heights[col] += item.height + gap;
+        height = Math.max(height, heights[col] - gap);
+        let parent = 0;
+        while (parent * 2 + 1 < columns) {
+            let child = parent * 2 + 1;
+            if (child + 1 < columns && before(heap[child + 1], heap[child])) child++;
+            if (!before(heap[child], col)) break;
+            heap[parent] = heap[child];
+            parent = child;
+        }
+        heap[parent] = col;
+    });
+    const x = offsets(widths, gap);
+    return {
+        width: x.total, height, columns, mode: "masonry" as const,
+        positions: () => items.map((item, i) => ({ x: x.starts[assigned[i]] + (widths[assigned[i]] - item.width) / 2, y: tops[i] })),
+    };
+}
+
+export type Packing = Size & { positions: Position[]; columns: number; mode: "grid" | "masonry" | "flow" };
+
+/** 非空单元列表。仅为胜出的方案创建坐标对象，智能模式相近时优先规整的网格。 */
+export function packBoxes(items: Size[], mode: PackMode, gap: number, aspect: number, columns = 0): Packing {
+    const requested = mode === "row" ? items.length : mode === "column" ? 1 : columns;
+    const area = items.reduce((sum, item) => sum + item.width * item.height, 0);
+    let best: ReturnType<typeof measureGrid | typeof measureMasonry> | undefined;
     let bestScore = Infinity;
-    for (let columns = 1; columns <= units.length; columns += 1) {
-        const rows = Math.ceil(units.length / columns);
-        const columnWidths = new Array<number>(columns).fill(0);
-        const rowHeights = new Array<number>(rows).fill(0);
-        units.forEach((unit, index) => {
-            const column = index % columns;
-            const row = Math.floor(index / columns);
-            columnWidths[column] = Math.max(columnWidths[column], unit.width);
-            rowHeights[row] = Math.max(rowHeights[row], unit.height);
-        });
-        const width = columnWidths.reduce((sum, value) => sum + value, 0) + GAP * (columns - 1);
-        const height = rowHeights.reduce((sum, value) => sum + value, 0) + GAP * (rows - 1);
-        const score = Math.abs(Math.log(width / Math.max(height, 1) / TARGET_ASPECT));
-        if (score < bestScore) {
-            bestScore = score;
-            bestColumns = columns;
+    const mixed = mode === "smart" && items.some((item) => item.height !== items[0].height);
+    for (const count of columnChoices(items, gap, aspect, requested)) {
+        const measures = mode === "masonry" ? [measureMasonry] : mixed ? [measureGrid, measureMasonry] : [measureGrid];
+        for (const measure of measures) {
+            const layout = measure(items, count, gap);
+            const ratio = Math.abs(Math.log(layout.width / layout.height / aspect));
+            const waste = 1 - area / (layout.width * layout.height);
+            const tail = (count - items.length % count) % count;
+            const score = ratio + 1.6 * waste + (layout.mode === "grid" ? 0.25 * tail / count : 0.06);
+            if (score < bestScore) {
+                best = layout;
+                bestScore = score;
+            }
         }
     }
-
-    const columns = bestColumns;
-    const columnWidths = new Array<number>(columns).fill(0);
-    const rowHeights = new Array<number>(Math.ceil(units.length / columns)).fill(0);
-    units.forEach((unit, index) => {
-        const column = index % columns;
-        const row = Math.floor(index / columns);
-        columnWidths[column] = Math.max(columnWidths[column], unit.width);
-        rowHeights[row] = Math.max(rowHeights[row], unit.height);
-    });
-    const columnXs = columnWidths.map((_, index) => columnWidths.slice(0, index).reduce((sum, width) => sum + width + GAP, 0));
-    const rowYs = rowHeights.map((_, index) => rowHeights.slice(0, index).reduce((sum, height) => sum + height + GAP, 0));
-
-    const placed = units.map((unit, index) => {
-        const column = index % columns;
-        const row = Math.floor(index / columns);
-        return {
-            unit,
-            x: columnXs[column] + (columnWidths[column] - unit.width) / 2,
-            y: rowYs[row] + (rowHeights[row] - unit.height) / 2,
-        };
-    });
-
-    const originalBounds = boundsOf(units);
-    const laidBounds = boundsOf(placed.map((item) => ({ x: item.x, y: item.y, width: item.unit.width, height: item.unit.height })));
-    const offsetX = (originalBounds.left + originalBounds.right) / 2 - (laidBounds.left + laidBounds.right) / 2;
-    const offsetY = (originalBounds.top + originalBounds.bottom) / 2 - (laidBounds.top + laidBounds.bottom) / 2;
-
-    placed.forEach(({ unit, x, y }) => {
-        const dx = x + offsetX - unit.x;
-        const dy = y + offsetY - unit.y;
-        unit.nodeIds.forEach((id) => {
-            const node = nodeById.get(id);
-            if (node) result.set(id, { x: node.position.x + dx, y: node.position.y + dy });
-        });
-    });
-    return result;
+    return { ...best!, positions: best!.positions() };
 }

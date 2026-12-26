@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { CanvasNodeMetadata, CanvasNodeType } from "../types";
+import type { LayoutOptions } from "../utils/canvas-auto-layout";
 
 type CanvasUiStore = {
     generationDefaults: Partial<Record<CanvasNodeType.Image | CanvasNodeType.Video, Pick<CanvasNodeMetadata, "quality" | "size" | "vquality">>>;
+    layoutOptions?: LayoutOptions;
     gridSpacing: number;
     minimapOpen: boolean;
     openProjectId: string | null;
@@ -42,5 +44,5 @@ export const useCanvasUiStore = create<CanvasUiStore>()(persist((set) => ({
     removeSelectedProjectIds: (ids) => set((state) => ({ selectedProjectIds: state.selectedProjectIds.filter((id) => !ids.includes(id)) })),
 }), {
     name: "infinite-canvas:canvas_ui_store",
-    partialize: (state) => ({ generationDefaults: state.generationDefaults, gridSpacing: state.gridSpacing, minimapOpen: state.minimapOpen }),
+    partialize: (state) => ({ layoutOptions: state.layoutOptions, generationDefaults: state.generationDefaults, gridSpacing: state.gridSpacing, minimapOpen: state.minimapOpen }),
 }));
