@@ -1,4 +1,4 @@
-import { resolveImageUrl, uploadImage, type UploadedImage } from "@/services/image-storage";
+import { cachedImageUrl, resolveImageUrl, uploadImage, type UploadedImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata } from "../types";
@@ -8,9 +8,53 @@ export function imageMetadata(image: UploadedImage): CanvasNodeMetadata {
     return { content: image.url, storageKey: image.storageKey, status: "success", naturalWidth: image.width, naturalHeight: image.height, bytes: image.bytes, mimeType: image.mimeType };
 }
 
-export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
+// 上一次浏览器会话的 blob: 不能拿来当图片地址。只清理临时地址，不改存储键和持久源。
+export function initialCanvasMedia(nodes: CanvasNodeData[]) {
+    return nodes.map((node) => {
+        const key = node.metadata?.storageKey;
+        if (!key || !node.metadata?.content?.startsWith("blob:")) return node;
+        const content = isCanvasImageNodeType(node.type) ? cachedImageUrl(key) || "" : "";
+        return content === node.metadata.content ? node : { ...node, metadata: { ...node.metadata, content } };
+    });
+}
+
+// 媒体恢复期间允许拖动、删除和换图。只合并仍属于同一份资源的字段，绝不整批 setNodes 覆盖编辑。
+export function canvasMediaUpdater(initial: CanvasNodeData[], resolved: CanvasNodeData[]) {
+    const changes = new Map<string, { before: CanvasNodeData; after: CanvasNodeData }>();
+    resolved.forEach((after, index) => {
+        const before = initial[index];
+        if (after.metadata?.content !== before.metadata?.content || after.metadata?.storageKey !== before.metadata?.storageKey) {
+            changes.set(before.id, { before, after });
+        }
+    });
+    if (!changes.size) return;
+    // 当前状态与撤销快照共享同一数组时，更新后也必须共享，避免打开就多一条撤销记录。
+    const cached = new WeakMap<CanvasNodeData[], CanvasNodeData[]>();
+    return (nodes: CanvasNodeData[]) => {
+        const hit = cached.get(nodes);
+        if (hit) return hit;
+        let changed = false;
+        const result = nodes.map((node) => {
+            const change = changes.get(node.id);
+            if (!change || !node.metadata) return node;
+            const { before, after } = change;
+            if (node.type !== before.type || node.metadata.storageKey !== before.metadata?.storageKey || node.metadata.content !== before.metadata?.content || node.metadata.clientTaskId !== before.metadata?.clientTaskId) return node;
+            changed = true;
+            const media = before.metadata?.storageKey ? { content: after.metadata?.content } : {
+                content: after.metadata?.content, storageKey: after.metadata?.storageKey, naturalWidth: after.metadata?.naturalWidth,
+                naturalHeight: after.metadata?.naturalHeight, bytes: after.metadata?.bytes, mimeType: after.metadata?.mimeType,
+            };
+            return { ...node, metadata: { ...node.metadata, ...media } };
+        });
+        cached.set(nodes, changed ? result : nodes);
+        return changed ? result : nodes;
+    };
+}
+
+export async function hydrateCanvasImages(nodes: CanvasNodeData[], signal?: AbortSignal) {
     // 限制并发：服务端存储的画布首次恢复时会逐节点请求元数据，N 路并发会把连接池和服务端打满
     return mapWithConcurrency(nodes, 6, async (node) => {
+            if (signal?.aborted) return node;
             try {
                 const content = node.metadata?.content;
                 if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveMediaUrl(node.metadata.storageKey, content) } };
@@ -29,7 +73,7 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
                 return { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded) } };
             } catch (error) {
                 console.error("节点媒体恢复失败", node.id, error);
-                return node;
+                return initialCanvasMedia([node])[0];
             }
     });
 }
@@ -48,16 +92,12 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, worker: (item
 }
 
 // 恢复媒体时整体加超时兜底：底层 IndexedDB/图片解码卡住时，画布仍然可以进入
-export async function hydrateCanvasImagesSafe(nodes: CanvasNodeData[]) {
+export async function hydrateCanvasImagesSafe(nodes: CanvasNodeData[], signal?: AbortSignal) {
     try {
-        return await withTimeout(hydrateCanvasImages(nodes), 15000);
+        return await withTimeout(hydrateCanvasImages(nodes, signal), 15000);
     } catch (error) {
         console.error("画布媒体恢复超时，改用原始节点", error);
-        return nodes.map((node) =>
-            node.metadata?.storageKey && (node.metadata?.content || "").startsWith("blob:")
-                ? { ...node, metadata: { ...node.metadata, content: "" } }
-                : node,
-        );
+        return initialCanvasMedia(nodes);
     }
 }
 

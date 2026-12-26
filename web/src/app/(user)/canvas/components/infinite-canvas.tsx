@@ -34,8 +34,6 @@ type GestureHandlers = {
 export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", gridSize = 48, alignmentGuides = {}, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, overlay, children }: InfiniteCanvasProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const viewport = useCommittedViewport();
-    const gridSizeRef = useRef(gridSize);
-    gridSizeRef.current = gridSize;
     const panState = useRef({
         isPanning: false,
         startX: 0,
@@ -51,6 +49,7 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
     const nextViewportRef = useRef<ViewportTransform | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const wheelGestureRef = useRef<ViewportTransform | null>(null);
+    const wheelBounds = useRef<DOMRect | null>(null);
     const wheelCommitTimerRef = useRef<number | null>(null);
     const wheelFrameRef = useRef<number | null>(null);
     const wheelActiveRef = useRef(false);
@@ -97,6 +96,7 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
             wheelFrameRef.current = null;
         }
         wheelGestureRef.current = null;
+        wheelBounds.current = null;
         stopWheelGesture();
     };
 
@@ -113,6 +113,7 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
             wheelFrameRef.current = null;
         }
         wheelGestureRef.current = null;
+        wheelBounds.current = null;
         stopWheelGesture();
         viewportStore.commit(pending);
     };
@@ -126,12 +127,17 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
         } else if (target?.closest("[data-canvas-no-zoom],.ant-modal,.ant-popover,.ant-dropdown,.ant-select-dropdown,.ant-picker-dropdown")) return;
 
         // 缩放手势期间只写 DOM 不进 React state：停手 140ms 后一次性提交。
-        const live = viewportStore.getLive();
-        const delta = -event.deltaY;
+        // 高频触控板一帧会发多次事件，必须从上次尚未绘制的目标继续算，不能丢掉前几次。
+        const live = wheelGestureRef.current ?? viewportStore.getLive();
+        const unit = event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? 300 : 1;
+        const delta = -event.deltaY * unit;
         const factor = Math.pow(1.1, delta / 100);
         const newScale = Math.min(Math.max(live.k * factor, 0.05), 5);
-        const rect = containerRef.current?.getBoundingClientRect();
+        if (newScale === live.k) return;
+        // 同一手势容器原点不变，避免每个滚轮事件都强制读布局。
+        const rect = wheelBounds.current ?? containerRef.current?.getBoundingClientRect();
         if (!rect) return;
+        wheelBounds.current = rect;
 
         const mouseX = event.clientX - rect.left;
         const mouseY = event.clientY - rect.top;
@@ -142,16 +148,33 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
         wheelGestureRef.current = next;
         startWheelGesture();
         if (!wheelFrameRef.current) {
-            wheelFrameRef.current = requestAnimationFrame(() => {
+            // 鼠标单格滚动分摊到几帧；触控板的小步输入直接跟手。三项共用系数，保持光标锚点。
+            const smooth = Math.abs(delta) >= 40 && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            let previousTime = performance.now() - 8;
+            const tick = (time: number) => {
                 wheelFrameRef.current = null;
-                const pending = wheelGestureRef.current;
-                if (pending) viewportStore.applyLive(pending);
-            });
+                const target = wheelGestureRef.current;
+                if (!target) return;
+                const from = viewportStore.getLive();
+                const distance = Math.max(Math.abs(target.x - from.x), Math.abs(target.y - from.y), Math.abs(target.k / from.k - 1) * 1000);
+                if (!smooth || distance < 0.25) {
+                    viewportStore.applyLive(target);
+                    return;
+                }
+                const t = 1 - Math.exp(-Math.max(1, time - previousTime) / 23);
+                previousTime = time;
+                viewportStore.applyLive({ x: from.x + (target.x - from.x) * t, y: from.y + (target.y - from.y) * t, k: from.k + (target.k - from.k) * t });
+                wheelFrameRef.current = requestAnimationFrame(tick);
+            };
+            wheelFrameRef.current = requestAnimationFrame(tick);
         }
         if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
         wheelCommitTimerRef.current = window.setTimeout(() => {
             wheelCommitTimerRef.current = null;
-            flushPendingWheel();
+            // 首次绘制可能占用超过 140ms。给排队的滚轮输入一帧机会，避免误判停手而恢复原图解码。
+            requestAnimationFrame(() => {
+                if (wheelGestureRef.current === next) flushPendingWheel();
+            });
         }, 140);
     };
 
@@ -239,22 +262,20 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
 
     handlersRef.current.blur = () => {
         if (panState.current.isPanning) handlersRef.current.pointerUp();
+        flushPendingWheel();
     };
     handlersRef.current.wheel = handleWheel;
 
     useLayoutEffect(() => {
-        viewportStore.registerDom(worldRef.current, gridRef.current, gridSizeRef.current);
-    }, []);
+        viewportStore.registerDom(worldRef.current, gridRef.current, gridSize);
+        return () => viewportStore.registerDom(null, null, gridSize);
+    }, [backgroundMode, gridSize]);
 
     useLayoutEffect(() => {
         // 手势中任何 React 重渲染都会把 world 的 transform 打回旧的 committed 值，
         // 渲染后立刻补写 live transform，避免画面瞬移回退一帧。
         viewportStore.reapplyLive();
     });
-
-    useEffect(() => {
-        viewportStore.setGridSize(gridSize);
-    }, [gridSize]);
 
     useEffect(() => {
         const isEditableTarget = (event: KeyboardEvent) => {
@@ -304,8 +325,7 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
             window.removeEventListener("pointerup", onPointerUp);
             window.removeEventListener("pointercancel", onPointerUp);
             if (frameRef.current) cancelAnimationFrame(frameRef.current);
-            if (wheelFrameRef.current) cancelAnimationFrame(wheelFrameRef.current);
-            if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
+            cancelWheelGesture();
         };
     }, []);
 
@@ -375,7 +395,7 @@ export function InfiniteCanvas({ containerRef, tool, backgroundMode = "lines", g
             <div
                 ref={worldRef}
                 className="absolute origin-top-left"
-                style={{ transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.k})`, willChange: "transform", "--canvas-inverse-scale": 1 / viewport.k } as React.CSSProperties}
+                style={{ transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.k})`, willChange: "transform" }}
             >
                 {children}
             </div>
@@ -388,12 +408,13 @@ function CanvasGrid({ viewport, mode, gridSize, gridRef }: { viewport: ViewportT
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     if (mode === "blank") return null;
 
-    const size = Math.max(gridSize * viewport.k, 1);
-    const x = viewport.x % size;
-    const y = viewport.y % size;
+    const bleed = gridSize * 5; // 只向右、下多铺够最大缩放时的一格。
     const dotSize = viewport.k < 0.12 ? 0.8 : 1.15;
-    const backgroundImage =
-        mode === "dots" ? `radial-gradient(circle, ${theme.canvas.dot} ${dotSize}px, transparent ${dotSize + 0.2}px)` : `linear-gradient(${theme.canvas.line} 1px, transparent 1px), linear-gradient(90deg, ${theme.canvas.line} 1px, transparent 1px)`;
+    // 一个可重复的小图案替代两层全屏渐变。无 viewBox，线宽和点半径保持 CSS 像素大小。
+    const pattern = mode === "dots"
+        ? `<circle cx="50%" cy="50%" r="${dotSize}" fill="${theme.canvas.dot}"/>`
+        : `<g fill="${theme.canvas.line}"><rect width="100%" height="1"/><rect width="1" height="100%"/></g>`;
+    const backgroundImage = `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">${pattern}</svg>`)}")`;
 
     // 用 transform 位移替代 background-position：后者每帧都要重绘整块背景。
     return (
@@ -402,10 +423,9 @@ function CanvasGrid({ viewport, mode, gridSize, gridRef }: { viewport: ViewportT
                 ref={gridRef}
                 style={{
                     position: "absolute",
-                    inset: "-340px",
+                    inset: `0 -${bleed}px -${bleed}px 0`,
+                    transformOrigin: "top left",
                     backgroundImage,
-                    backgroundSize: `${size}px ${size}px`,
-                    transform: `translate3d(${x}px, ${y}px, 0)`,
                     willChange: "transform",
                 }}
             />

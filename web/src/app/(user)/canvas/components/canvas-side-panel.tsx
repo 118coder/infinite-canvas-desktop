@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type UIEvent as ReactUIEvent } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Empty, Input, Pagination, Select, Spin } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { BookOpen, ChevronRight, Clapperboard, Eye, EyeOff, FileText, Group, Image as ImageIcon, Music2, Plus, Search, Settings2, Type, Video } from "lucide-react";
@@ -13,10 +13,10 @@ import { useAssetFilters } from "@/hooks/use-asset-filters";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { cn } from "@/lib/utils";
 import { fetchPrompts, type Prompt } from "@/services/api/prompts";
-import { ensureImagePreview, previewUrlFor, smallImagePreviewKey, SMALL_IMAGE_PREVIEW_MAX_EDGE, subscribeImagePreviews } from "@/services/image-storage";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
+import { nodePreview, useCanvasPreview } from "../use-canvas-preview";
+import { isNodeHiddenFast } from "../utils/canvas-hidden-nodes";
 
 import { CanvasNodeType, type CanvasNodeData } from "../types";
 import { isCanvasImageNodeType } from "../utils/canvas-panorama";
@@ -190,10 +190,15 @@ const NODE_ROW_GAP = 6;
 const NODE_ROW_STRIDE = NODE_ROW_HEIGHT + NODE_ROW_GAP;
 const NODE_WINDOW_EXTRA = 8;
 
+// 只给窗口内的行请求小档，一张图到达只刷新自己的 40px 缩略图。
+function NodeThumbnail({ node }: { node: CanvasNodeData }) {
+    const preview = useCanvasPreview(nodePreview(node));
+    return preview?.url ? <img src={preview.url} alt={node.title} loading="lazy" decoding="async" draggable={false} className="size-full object-cover" /> : <ImageIcon className="size-5 opacity-60" />;
+}
+
 function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, hiddenNodeIds, onToggleNodeHidden, theme }: { nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onFocusNode: (nodeId: string) => void; hiddenNodeIds: ReadonlySet<string>; onToggleNodeHidden: (nodeId: string) => void; theme: CanvasTheme }) {
     // 节点拖动时 nodes 每帧变化，用延迟值让长列表不逐帧重建；数量显示仍用原始 nodes
     const deferredNodes = useDeferredValue(nodes);
-    const projectId = useCanvasUiStore((state) => state.openProjectId) || "";
     const [keyword, setKeyword] = useState("");
     const [typeFilter, setTypeFilter] = useState<string>("all");
     const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
@@ -208,47 +213,6 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, hiddenNodeIds, on
         const end = Math.ceil((scrollTop + clientHeight) / NODE_ROW_STRIDE) + NODE_WINDOW_EXTRA;
         setWindowRange((current) => (current.start === start && current.end === end ? current : { start, end }));
     }, []);
-    // ④ 滚动期间暂缓预览订阅触发的重渲染：滚动停止 160ms 后再统一刷新，边滚边渲染缩略图替换不再抖动
-    const [, setPreviewRevision] = useState(0);
-    const scrollHoldRef = useRef(false);
-    const previewDirtyRef = useRef(false);
-    const scrollHoldTimerRef = useRef<number | null>(null);
-    useEffect(
-        () =>
-            subscribeImagePreviews(() => {
-                if (scrollHoldRef.current) previewDirtyRef.current = true;
-                else setPreviewRevision((value) => value + 1);
-            }),
-        [],
-    );
-    const handleRowsScroll = useCallback(
-        (event: ReactUIEvent<HTMLDivElement>) => {
-            scrollHoldRef.current = true;
-            if (scrollHoldTimerRef.current) window.clearTimeout(scrollHoldTimerRef.current);
-            scrollHoldTimerRef.current = window.setTimeout(() => {
-                scrollHoldRef.current = false;
-                if (previewDirtyRef.current) {
-                    previewDirtyRef.current = false;
-                    setPreviewRevision((value) => value + 1);
-                }
-            }, 160);
-            updateWindow(event.currentTarget.scrollTop, event.currentTarget.clientHeight);
-        },
-        [updateWindow],
-    );
-
-    // 40px 行缩略图用 256px 小档预览（解码体积比 1536 主档小一个量级），缺了就地生成
-    useEffect(() => {
-        deferredNodes.forEach((node) => {
-            if (!isCanvasImageNodeType(node.type) || !node.metadata?.content) return;
-            const content = node.metadata.content;
-            const storageKey = node.metadata.storageKey;
-            const source = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-            const key = smallImagePreviewKey(`canvas-node:${projectId}:${node.id}`);
-            if (previewUrlFor(key, source)) return;
-            void ensureImagePreview(key, content, storageKey, source, false, SMALL_IMAGE_PREVIEW_MAX_EDGE).catch(() => undefined);
-        });
-    }, [deferredNodes, projectId]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
@@ -320,18 +284,16 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, hiddenNodeIds, on
             <div className="px-3 pb-2.5">
                 <Input size="small" allowClear prefix={<Search className="size-3.5 text-stone-400" />} placeholder="搜索节点" value={keyword} onChange={(event) => setKeyword(event.target.value)} />
             </div>
-            <div ref={rowsScrollRef} className="thin-scrollbar overscroll-contain min-h-0 flex-1 overflow-y-auto px-2 pb-3" onScroll={handleRowsScroll}>
+            <div ref={rowsScrollRef} className="thin-scrollbar overscroll-contain min-h-0 flex-1 overflow-y-auto px-2 pb-3" onScroll={(event) => updateWindow(event.currentTarget.scrollTop, event.currentTarget.clientHeight)}>
                 {treeRows.length ? (
                     <>
                         <div style={{ height: windowRange.start * NODE_ROW_STRIDE }} />
                         <div className="space-y-1.5">
                             {treeRows.slice(windowRange.start, windowRange.end).map(({ node, depth, hasChildren }) => {
                             const Icon = NODE_TYPE_ICON[node.type] || FileText;
-                            const hasImage = isCanvasImageNodeType(node.type) && node.metadata?.content;
+                            const hasImage = isCanvasImageNodeType(node.type) && node.metadata?.content && !isNodeHiddenFast(node, hiddenNodeIds);
                             const active = selectedNodeIds.has(node.id);
-                            const previewSource = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${node.metadata?.storageKey || node.metadata?.content}`;
-                            const rowKey = `canvas-node:${projectId}:${node.id}`;
-                            const rowImage = previewUrlFor(smallImagePreviewKey(rowKey), previewSource) || previewUrlFor(rowKey, previewSource) || node.metadata?.content;
+
                             return (
                                 <div key={node.id} className={cn("group relative flex items-center rounded-lg transition [content-visibility:auto] [contain-intrinsic-size:auto_56px]", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5", hiddenNodeIds.has(node.id) && "opacity-50")} style={active ? { background: theme.toolbar.activeBg } : undefined}>
                                     {depth ? <span className="pointer-events-none absolute -left-3 top-[calc(-50%-0.4rem)] h-[calc(100%+0.4rem)] w-3 rounded-bl-md border-b border-l opacity-45" style={{ borderColor: theme.node.stroke }} /> : null}
@@ -350,7 +312,7 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, hiddenNodeIds, on
                                     >
                                         <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
                                             {hasImage ? (
-                                                <img src={rowImage} alt={node.title} loading="lazy" decoding="async" draggable={false} className="size-full object-cover" />
+                                                <NodeThumbnail node={node} />
                                             ) : (
                                                 <Icon className="size-5 opacity-60" />
                                             )}

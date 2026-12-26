@@ -1,8 +1,5 @@
-// 画布图片显示用的多级 LOD。
-// 4K 原图解码后约 33MB/张，500 张会直接压垮解码线程与 GPU 合成；
-// 因此画布显示永远只用位图档位，放大到最高档仍不足时拉伸最高档，绝不回退 4K 原图。
-// 档位复用既有 key 约定：@256 小档、@768 中档、无后缀主档 1536，新增 @2048 放大档。
-export const IMAGE_LOD_LEVELS = [256, 768, 1536, 2048] as const;
+// 1536 沿用无后缀主档。高分屏总览落在 256~512px 时，不必给每张图都解码 768 档。
+export const IMAGE_LOD_LEVELS = [256, 512, 768, 1536, 2048] as const;
 export const MAIN_LOD_LEVEL = 1536;
 export const MAX_LOD_LEVEL = 2048;
 export const SMALL_LOD_LEVEL = 256;
@@ -27,9 +24,11 @@ export function lodFallbackKeys(baseKey: string, targetLevel: number) {
 }
 
 /** 按屏幕实际渲染像素需求选档，结果离散，缩放过程中不会连续变化。 */
-export function pickLodLevel(requiredLongEdge: number) {
+export function pickLodLevel(requiredLongEdge: number, previousLevel = 0) {
     for (const level of IMAGE_LOD_LEVELS) {
-        if (requiredLongEdge <= level * LOD_HYSTERESIS) return level;
+        // 升档和回落用不同阈值，避免在档位边缘稍滚一下就重新解码。
+        const threshold = previousLevel > level ? 0.76 : LOD_HYSTERESIS;
+        if (requiredLongEdge <= level * threshold) return level;
     }
     return MAX_LOD_LEVEL;
 }
@@ -38,51 +37,62 @@ export function requiredLodLongEdge(renderedWidth: number, renderedHeight: numbe
     return Math.max(renderedWidth, renderedHeight) * scale * devicePixelRatio;
 }
 
-type ImageSourceChoice = {
-    previewUrl?: string;
-    originalUrl: string;
-};
+export type ImageSize = { width: number; height: number };
+export type ImageThumbnails = ImageSize & { blobs: Map<number, Blob> };
 
-/**
- * 画布显示统一入口：只要存在位图档位就用档位。
- * 原图只用于全屏预览；画布内遇到本地 blob/data 源（不会生成预览）才回退原图。
- */
-export function pickImageSource({ previewUrl, originalUrl }: ImageSourceChoice) {
-    return previewUrl || originalUrl;
+// 已知原始尺寸的 JPEG 让浏览器直接选较小的解码尺寸。未知尺寸、格式不支持或比例不符时读真实位图。
+async function decodeThumbnail(blob: Blob, maxEdge: number, size?: ImageSize) {
+    if (size && blob.type === "image/jpeg" && typeof ImageDecoder !== "undefined") {
+        const scale = maxEdge / Math.max(size.width, size.height);
+        if (scale < 1) {
+            let decoder: ImageDecoder | undefined;
+            try {
+                decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, desiredWidth: Math.max(1, Math.round(size.width * scale)), desiredHeight: Math.max(1, Math.round(size.height * scale)) });
+                const { image } = await decoder.decode();
+                if (Math.abs(image.displayWidth * size.height - image.displayHeight * size.width) <= Math.max(size.width, size.height)) return { bitmap: image, ...size };
+                image.close();
+            } catch {
+                // 部分浏览器支持 ImageDecoder 但未提供该编解码器。
+            } finally {
+                decoder?.close();
+            }
+        }
+    }
+    const bitmap = await createImageBitmap(blob);
+    return { bitmap, width: bitmap.width, height: bitmap.height };
 }
 
-export async function createImageThumbnail(blob: Blob, maxEdge: number = MAIN_LOD_LEVEL) {
-    const bitmap = await createImageBitmap(blob);
-    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-    if (scale === 1) {
-        bitmap.close();
-        // 原图本就小于该档位：直接缓存原 blob，保证 LOD 回退链每一档都有图可用，
-        // 否则小图会把 @256/@768 全部悬空、只能显示占位色。
-        return blob;
-    }
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    // OffscreenCanvas 可用时避免创建 DOM 节点与主线程 toBlob 回调，降低预览生成时的主线程占用。
-    if (typeof OffscreenCanvas !== "undefined") {
-        const canvas = new OffscreenCanvas(width, height);
-        const context = canvas.getContext("2d");
-        if (!context) {
-            bitmap.close();
-            return undefined;
+// 同一原图同时缺小档和显示档时，只展开一次像素。绘制结束立即释放原图，不等 WebP 编码。
+export async function createImageThumbnails(blob: Blob, levels: number[], size?: ImageSize): Promise<ImageThumbnails> {
+    const { bitmap, width, height } = await decodeThumbnail(blob, Math.max(...levels), size);
+    const blobs = new Map<number, Blob>();
+    const encodes: Promise<void>[] = [];
+    try {
+        for (const level of new Set(levels)) {
+            const scale = level / Math.max(width, height);
+            if (scale >= 1) {
+                blobs.set(level, blob);
+                continue;
+            }
+            const w = Math.max(1, Math.round(width * scale));
+            const h = Math.max(1, Math.round(height * scale));
+            const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : document.createElement("canvas");
+            if (!("convertToBlob" in canvas)) {
+                canvas.width = w;
+                canvas.height = h;
+            }
+            // 输出必定要回读编码，不让 8K 原图上传到负责画布缩放的 GPU 图层。
+            const context = canvas.getContext("2d", { willReadFrequently: true });
+            if (!context) continue;
+            context.drawImage(bitmap, 0, 0, w, h);
+            const encoded = "convertToBlob" in canvas
+                ? canvas.convertToBlob({ type: "image/webp", quality: 0.86 })
+                : new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.86));
+            encodes.push(encoded.then((result) => { if (result) blobs.set(level, result); }));
         }
-        context.drawImage(bitmap, 0, 0, width, height);
+    } finally {
         bitmap.close();
-        return await canvas.convertToBlob({ type: "image/webp", quality: 0.86 });
     }
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext("2d");
-    if (!context) {
-        bitmap.close();
-        return undefined;
-    }
-    context.drawImage(bitmap, 0, 0, width, height);
-    bitmap.close();
-    return new Promise<Blob | undefined>((resolve) => canvas.toBlob((result) => resolve(result || undefined), "image/webp", 0.86));
+    await Promise.all(encodes);
+    return { width, height, blobs };
 }

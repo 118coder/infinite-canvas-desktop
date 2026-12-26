@@ -13,8 +13,9 @@ import { createVideoGenerationTask, pollVideoGenerationTaskStatus, VIDEO_POLL_IN
 import { comfyOutputStorageKey, getWorkflowTask, submitWorkflowTask, workflowMediaSource, type WorkflowGenerationTask } from "@/services/api/workflow-generation";
 import type { WorkflowRef } from "@/lib/workflow-channel";
 import { channelProtocolForConfig, defaultConfig, resolveModelForCapability, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { collectImageStorageKeys, deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, resolveImageUrl, setCanvasGestureActive, smallImagePreviewKey, SMALL_IMAGE_PREVIEW_MAX_EDGE, uploadImage, uploadRemoteImageToServer, type UploadedImage } from "@/services/image-storage";
+import { collectImageStorageKeys, deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, releaseCanvasPreviews, resolveImageUrl, uploadImage, uploadRemoteImageToServer, type UploadedImage } from "@/services/image-storage";
 import { allLodKeys } from "@/lib/image-thumbnail";
+import { setCanvasGestureActive } from "@/services/image-preview-queue";
 import { downloadRemoteMedia, resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
@@ -71,7 +72,7 @@ import { buildNodeChatMessages, buildNodeGenerationContext, buildNodeGenerationI
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "../components/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "../components/infinite-canvas";
 import { Minimap } from "../components/canvas-mini-map";
-import { CanvasNode } from "../components/canvas-node";
+import { CanvasNode, RestoringCanvasMedia } from "../components/canvas-node";
 import { CanvasNodePromptPanel, type CanvasNodeGenerationMode, type CanvasVideoFrameOption } from "../components/canvas-node-prompt-panel";
 import type { CanvasVideoResourceOption } from "../components/canvas-video-settings-popover";
 import { CanvasToolbar } from "../components/canvas-toolbar";
@@ -82,7 +83,7 @@ import { FullscreenPreview } from "../components/canvas-fullscreen-preview";
 import { DEFAULT_CANVAS_AGENT_PANEL, DEFAULT_CANVAS_SIDE_PANEL, useCanvasStore } from "../stores/use-canvas-store";
 import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
 import { useUpdateStore } from "@/stores/use-update-store";
-import { hydrateCanvasImagesSafe, imageMetadata } from "../utils/canvas-media-restore";
+import { canvasMediaUpdater, hydrateCanvasImagesSafe, imageMetadata, initialCanvasMedia } from "../utils/canvas-media-restore";
 import { consumePendingCanvasInsert, rememberCanvasId } from "@/lib/canvas-handoff";
 import { recordRecentAssetId } from "@/hooks/use-asset-filters";
 import { assistantReferenceContentFromNode, buildNodeMentionReferences, buildNodeMentionReferencesIndexed, buildResourceIndex, isCanvasReferenceNode } from "../utils/canvas-resource-references";
@@ -245,28 +246,20 @@ function CanvasPageErrorFallback() {
 function CanvasRefreshShell() {
     return (
         <main className="relative h-full min-h-0 overflow-hidden bg-background text-foreground">
-            <div
-                className="absolute inset-0 opacity-60"
-                style={{
-                    backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
-                    backgroundSize: "28px 28px",
-                }}
-            />
-
-            <div className="absolute bottom-5 left-1/2 z-50 flex h-14 -translate-x-1/2 items-center gap-1 rounded-xl border px-2 shadow-lg backdrop-blur" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
+            <div className="absolute bottom-5 left-1/2 z-50 flex h-14 -translate-x-1/2 items-center gap-1 rounded-xl border px-2 shadow-lg" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
                 {Array.from({ length: 7 }).map((_, index) => (
                     <div key={index} className="size-8 rounded-md bg-current opacity-10" />
                 ))}
             </div>
 
-            <div className="absolute bottom-24 left-6 z-50 h-40 w-[240px] rounded-lg border shadow-2xl backdrop-blur-sm" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
+            <div className="absolute bottom-24 left-6 z-50 h-40 w-[240px] rounded-lg border shadow-2xl" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
                 <div className="absolute left-7 top-7 h-5 w-12 rounded-sm bg-current opacity-10" />
                 <div className="absolute left-28 top-16 h-6 w-16 rounded-sm bg-current opacity-10" />
                 <div className="absolute bottom-7 left-16 h-8 w-20 rounded-sm bg-current opacity-10" />
                 <div className="absolute inset-5 rounded border border-current opacity-15" />
             </div>
 
-            <div className="absolute bottom-5 left-5 z-50 flex h-14 w-[260px] items-center gap-2 rounded-xl border px-2 shadow-lg backdrop-blur" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
+            <div className="absolute bottom-5 left-5 z-50 flex h-14 w-[260px] items-center gap-2 rounded-xl border px-2 shadow-lg" style={{ background: "var(--background)", borderColor: "var(--border)" }} aria-hidden="true">
                 <div className="size-8 rounded-md bg-current opacity-10" />
                 <div className="size-8 rounded-md bg-current opacity-10" />
                 <div className="h-1 flex-1 rounded-full bg-current opacity-10" />
@@ -337,6 +330,7 @@ function NodeCreateMenu({
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const menuRef = useRef<HTMLDivElement>(null);
+    useLayoutEffect(() => viewportStore.keepScreenSize(menuRef.current), []);
 
     useEffect(() => {
         const handlePointerDown = (event: PointerEvent) => {
@@ -468,6 +462,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [pendingPanoramaImport, setPendingPanoramaImport] = useState<PendingPanoramaImport | null>(null);
     const [projectLoaded, setProjectLoaded] = useState(false);
+    const [restoringMedia, setRestoringMedia] = useState(true);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
@@ -520,8 +515,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     );
 
     const nodesRef = useRef(nodes);
-    const previewSourcesRef = useRef(new Map<string, string>());
-    const previewHiddenRef = useRef(new Set<string>());
+    const previewIdsRef = useRef(new Set<string>());
     const consumedAgentRequestProjectRef = useRef<string | null>(null);
     const connectionsRef = useRef(connections);
     const selectedNodeIdsRef = useRef(selectedNodeIds);
@@ -721,6 +715,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useEffect(() => {
         if (!hydrated) return;
         setProjectLoaded(false);
+        setRestoringMedia(true);
         setInitialAgentRequest(null);
         setReferencePickerNodeId(null);
         consumedAgentRequestProjectRef.current = null;
@@ -730,37 +725,14 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             return;
         }
 
+        const controller = new AbortController();
         const restore = async () => {
-            // 隐藏集合与视口一样按项目单独恢复，绝不能写进 project.nodes
-            await loadHiddenNodeIds(projectId);
-            const storedViewport = await loadViewport(projectId).catch(() => null);
+            // 首屏只等两条很小的视图偏好。媒体地址并行恢复，绝不预读全项目 1536 档。
             const resetNodes = resetInterruptedGeneration(project.nodes);
-            // 多档 LOD：清理名单必须包含全部档位，否则打开画布会把未列入的档位误删重生成。
-            const previewKeys = new Set(
-                resetNodes
-                    .filter((node) => isCanvasImageNodeType(node.type))
-                    .flatMap((node) => allLodKeys(`canvas-node:${projectId}:${node.id}`)),
-            );
-            // 恢复链路任何一步抛错都不能让画布停在骨架屏：先渲染节点，媒体再兜底。
-            let restoredNodes: CanvasNodeData[] = resetNodes;
-            try {
-                void deleteUnusedImagePreviews(`canvas-node:${projectId}:`, previewKeys);
-                await Promise.all(
-                    resetNodes.map((node) => {
-                        if (!isCanvasImageNodeType(node.type)) return undefined;
-                        const content = node.metadata?.content || "";
-                        const storageKey = node.metadata?.storageKey;
-                        const source = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-                        return ensureImagePreview(`canvas-node:${projectId}:${node.id}`, content, storageKey, source, true).catch(() => undefined);
-                    }),
-                );
-                // @256 小档由下方 previewSources effect 在 setNodes 后统一排队生成，
-                // 队列只在空闲时段推进，不再额外延时重复触发 500 次请求。
-                restoredNodes = await hydrateCanvasImagesSafe(resetNodes);
-            } catch (error) {
-                console.error("恢复画布媒体失败，已回退为原始节点", error);
-                restoredNodes = resetNodes;
-            }
+            const media = hydrateCanvasImagesSafe(resetNodes, controller.signal);
+            const [storedViewport] = await Promise.all([loadViewport(projectId), loadHiddenNodeIds(projectId)]);
+            if (controller.signal.aborted) return;
+            const restoredNodes = initialCanvasMedia(resetNodes);
             for (const node of restoredNodes) {
                 const id = node.metadata?.clientTaskId;
                 if (!id) continue;
@@ -769,6 +741,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 nodeTaskRunsRef.current.set(`${node.id}:${id}`, run);
             }
             const restoredSessions = syncAssistantReferences(project.chatSessions || [], restoredNodes, true);
+            nodesRef.current = restoredNodes;
             setNodes(restoredNodes);
             setConnections(project.connections);
             setChatSessions(restoredSessions);
@@ -796,11 +769,27 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setHistoryState({ canUndo: false, canRedo: false });
             rememberCanvasId(projectId);
             setProjectLoaded(true);
+
+            const resolved = await media;
+            if (controller.signal.aborted) return;
+            setRestoringMedia(false);
+            const apply = canvasMediaUpdater(restoredNodes, resolved);
+            if (apply) {
+                setNodes(apply);
+                for (const entry of [...historyRef.current.past, ...historyRef.current.future, ...(lastHistoryRef.current ? [lastHistoryRef.current] : [])]) entry.nodes = apply(entry.nodes);
+                setChatSessions((sessions) => syncAssistantReferences(sessions, apply(nodesRef.current)));
+            }
         };
         void restore().catch((error) => {
+            if (controller.signal.aborted) return;
             console.error("打开画布失败", error);
+            setRestoringMedia(false);
             setProjectLoaded(true);
         });
+        return () => {
+            controller.abort();
+            releaseCanvasPreviews(projectId);
+        };
     }, [hydrated, openProject, projectId, router]);
 
     useEffect(() => {
@@ -1044,38 +1033,24 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [nodes, connections, selectedNodeIds, connectingParams, connectionTargetNodeId, pendingConnectionCreate]);
 
     useEffect(() => {
-        const previous = previewSourcesRef.current;
-        const next = new Map<string, string>();
-        const previouslyHidden = previewHiddenRef.current;
-        const nowHidden = new Set<string>();
-
-        nodes.forEach((node) => {
-            if (!isCanvasImageNodeType(node.type)) return;
-            const content = node.metadata?.content || "";
-            const storageKey = node.metadata?.storageKey;
-            if (!content && !storageKey) return;
-            const source = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-            next.set(node.id, source);
-            // 隐藏的图片不排队生成小档，把队列预算让给视口内真正要显示的图片；
-            // 取消隐藏时 previouslyHidden 会命中，重新排队。
-            if (isNodeHiddenFast(node, hiddenNodeIds)) {
-                nowHidden.add(node.id);
-                return;
-            }
-            // 新图只排队生成 @256 小档（缩小态瓦片与侧栏共用）；
-            // 1536/2048 高档由 ImageContent 在节点真正放大进入完整模式时按需生成，
-            // 500 张 4K 图不会在打开画布时一次性生成 500 张大档位。
-            if (previous.get(node.id) !== source || previouslyHidden.has(node.id)) {
-                // 后台小档用低优先级：视口内节点当前档位的请求会插到这批任务前面
-                void ensureImagePreview(smallImagePreviewKey(`canvas-node:${projectId}:${node.id}`), content, storageKey, source, false, SMALL_IMAGE_PREVIEW_MAX_EDGE, 2).catch(() => undefined);
-            }
-        });
-
-        const removed = [...previous.keys()].filter((id) => !next.has(id));
-        previewSourcesRef.current = next;
-        previewHiddenRef.current = nowHidden;
+        // 生成由实际显示图片的组件请求。这里仅做删除清理，不再给全画布排队。
+        if (!projectLoaded) return;
+        const next = new Set(nodes.filter((node) => isCanvasImageNodeType(node.type) && (node.metadata?.content || node.metadata?.storageKey)).map((node) => node.id));
+        const removed = [...previewIdsRef.current].filter((id) => !next.has(id));
+        previewIdsRef.current = next;
         if (removed.length) void deleteImagePreviews(removed.map((id) => `canvas-node:${projectId}:${id}`));
-    }, [nodes, projectId, hiddenNodeIds]);
+    }, [nodes, projectId, projectLoaded]);
+
+    useEffect(() => {
+        if (!projectLoaded) return;
+        // 推迟全库键名扫描，让首屏缓存先读取。以执行时的节点为准，避免误删刚插入的图。
+        const timer = setTimeout(() => {
+            const prefix = `canvas-node:${projectId}:`;
+            const keys = new Set([...previewIdsRef.current].flatMap((id) => allLodKeys(prefix + id)));
+            void deleteUnusedImagePreviews(prefix, keys);
+        }, 1500);
+        return () => clearTimeout(timer);
+    }, [projectId, projectLoaded]);
 
     useLayoutEffect(() => {
         selectionBoxRef.current = selectionBox;
@@ -4991,8 +4966,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     focusAnimationRef.current = requestAnimationFrame(step);
                 } else {
                     focusAnimationRef.current = null;
-                    viewportStore.commit(next);
                     endFocusGesture();
+                    viewportStore.commit(next);
                 }
             };
             focusAnimationRef.current = requestAnimationFrame(step);
@@ -5124,6 +5099,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         ) : null
                     }
                 >
+                    <RestoringCanvasMedia value={restoringMedia}>
                     <CanvasStage
                         nodes={nodes}
                         connections={connections}
@@ -5141,12 +5117,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         hiddenNodeIds={hiddenNodeIds}
                         onSelectConnection={selectConnection}
                         onConnectionContextMenu={openConnectionContextMenu}
-                        renderNode={(node, scale, lightweight) => (
+                        renderNode={(node, imageLevel, lightweight) => (
                             <CanvasNode
                                 key={node.id}
                                 lightweight={lightweight}
                                 data={node}
-                                scale={scale}
+                                imageLevel={imageLevel}
                                 isSelected={selectedNodeIds.has(node.id)}
                                 isRelated={relatedHighlight.nodeIds.has(node.id)}
                                 isFocusRelated={activeNodeId === node.id}
@@ -5257,6 +5233,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             />
                         ) : null}
                     </CanvasStage>
+                    </RestoringCanvasMedia>
                 </InfiniteCanvas>
 
                 {referencePickerNodeId ? <button type="button" className="absolute left-1/2 top-4 z-[90] -translate-x-1/2 rounded-full border px-4 py-2 text-sm font-medium shadow-lg backdrop-blur" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} onClick={exitNodeReferenceSelection}>从画布选择参考 · ESC 返回输入框</button> : null}

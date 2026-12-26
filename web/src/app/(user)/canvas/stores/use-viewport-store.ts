@@ -18,7 +18,7 @@ let committed: ViewportTransform = { ...INITIAL_VIEWPORT };
 let liveTransform: ViewportTransform | null = null;
 let cullKey = 0;
 let gestureDepth = 0;
-let appliedScale = Number.NaN;
+let gridRasterSize = 0;
 let lastCull: ViewportTransform = { ...INITIAL_VIEWPORT };
 let dom: { world: HTMLElement | null; grid: HTMLElement | null; gridSize: number } = { world: null, grid: null, gridSize: 48 };
 let latestContainer: HTMLElement | null = null;
@@ -38,18 +38,18 @@ function bumpCull() {
 }
 
 function writeDom(next: ViewportTransform) {
-    const scaleChanged = next.k !== appliedScale;
-    if (dom.world) {
-        dom.world.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.k})`;
-        // 自定义属性是继承属性，每帧写会让整棵节点子树重新计算样式；只有缩放变化时才需要。
-        if (scaleChanged) dom.world.style.setProperty("--canvas-inverse-scale", String(1 / next.k));
+    if (dom.world) dom.world.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.k})`;
+    if (!dom.grid) return;
+    const size = Math.max(dom.gridSize * next.k, 1);
+    // 复用已绘制的背景，手势中只在跨过一档时重绘网格。停下后恢复准确线宽。
+    if (!liveTransform || size < gridRasterSize || size > gridRasterSize * 1.3) {
+        gridRasterSize = liveTransform && size < gridRasterSize ? size / 1.25 : size;
+        dom.grid.style.backgroundSize = `${gridRasterSize}px ${gridRasterSize}px`;
     }
-    if (dom.grid) {
-        const size = Math.max(dom.gridSize * next.k, 1);
-        if (scaleChanged) dom.grid.style.backgroundSize = `${size}px ${size}px`;
-        dom.grid.style.transform = `translate3d(${next.x % size}px, ${next.y % size}px, 0)`;
-    }
-    appliedScale = next.k;
+    // 左上角始终落在屏幕外最近的一格，换档时网格仍对齐世界原点。
+    const x = next.x - Math.ceil(next.x / size) * size;
+    const y = next.y - Math.ceil(next.y / size) * size;
+    dom.grid.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${size / gridRasterSize})`;
 }
 
 function maybeBumpCull(next: ViewportTransform) {
@@ -91,6 +91,14 @@ export const viewportStore = {
         liveListeners.add(listener);
         return () => { liveListeners.delete(listener); };
     },
+    // 反向缩放只影响弹出的面板/菜单，不向整棵图片树下发继承属性。
+    keepScreenSize(element: HTMLElement | null) {
+        if (!element) return;
+        const update = ({ k }: ViewportTransform) => element.style.setProperty("--canvas-inverse-scale", String(1 / k));
+        update(live);
+        liveListeners.add(update);
+        return () => { liveListeners.delete(update); };
+    },
     onCommit: (listener: LiveListener) => {
         commitListeners.add(listener);
         return () => { commitListeners.delete(listener); };
@@ -103,12 +111,7 @@ export const viewportStore = {
     registerDom(world: HTMLElement | null, grid: HTMLElement | null, gridSize: number) {
         dom = { world, grid, gridSize };
         latestContainer = world?.parentElement || null;
-        appliedScale = Number.NaN;
-        writeDom(liveTransform || committed);
-    },
-    setGridSize(gridSize: number) {
-        dom.gridSize = gridSize;
-        appliedScale = Number.NaN;
+        gridRasterSize = 0;
         writeDom(liveTransform || committed);
     },
     reapplyLive() {

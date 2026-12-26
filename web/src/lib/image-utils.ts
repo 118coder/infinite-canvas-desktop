@@ -42,10 +42,16 @@ export function readFileAsDataUrl(file: File, errorMessage = "读取图片失败
 export function readImageMeta(dataUrl: string) {
     return new Promise<{ width: number; height: number; mimeType: string }>((resolve) => {
         const image = new Image();
-        const done = () => resolve({ width: image.naturalWidth || 1024, height: image.naturalHeight || 1024, mimeType: dataUrl.match(/^data:([^;]+)/)?.[1] || "image/png" });
+        // 批量导图时不要让已完成的计时器再保留三秒大图和 data URL。
+        const done = () => {
+            clearTimeout(timer);
+            image.onload = image.onerror = null;
+            resolve({ width: image.naturalWidth || 1024, height: image.naturalHeight || 1024, mimeType: dataUrl.match(/^data:([^;]+)/)?.[1] || "image/png" });
+        };
+        const timer = setTimeout(done, 3000);
+        image.decoding = "async";
         image.onload = done;
         image.onerror = done;
-        setTimeout(done, 3000);
         image.src = dataUrl;
     });
 }

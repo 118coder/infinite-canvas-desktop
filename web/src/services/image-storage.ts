@@ -3,7 +3,8 @@
 import localforage from "localforage";
 
 import { nanoid } from "nanoid";
-import { allLodKeys, createImageThumbnail } from "@/lib/image-thumbnail";
+import { allLodKeys, MAIN_LOD_LEVEL, type ImageSize } from "@/lib/image-thumbnail";
+import { queueThumbnail } from "./image-preview-queue";
 import { readImageMeta } from "@/lib/image-utils";
 import { deleteAnonymousStorageFile, uploadAnonymousStorageFile } from "@/services/anonymous-storage";
 import { apiGet } from "@/services/api/request";
@@ -59,32 +60,40 @@ export type StorageConfig = {
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "image_files" });
 const previewStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_previews" });
-const objectUrls = new Map<string, string>();
+// URL 本来就持有底层 Blob。保留同一对象的引用，缩图时把文件句柄直接交给 Worker，不再 fetch(blob:) 复制整份文件。
+const objectUrls = new Map<string, { url: string; blob: Blob }>();
+
+function rememberImageBlob(storageKey: string, blob: Blob) {
+    const url = URL.createObjectURL(blob);
+    objectUrls.set(storageKey, { url, blob });
+    return url;
+}
+
+export function cachedImageUrl(storageKey: string) {
+    return objectUrls.get(storageKey)?.url;
+}
+
 // 同 key 并发去重：复制节点共享 storageKey 时避免重复 createObjectURL 造成泄漏
 const objectUrlRequests = new Map<string, Promise<string>>();
 // 服务端对象元数据会话级缓存（publicUrl/objectKey 不可变），避免恢复大画布时逐节点重复请求
 const storageInfoRequests = new Map<string, Promise<StorageObjectInfo | null>>();
-const previewUrls = new Map<string, { source: string; url: string }>();
-const previewSources = new Map<string, string>();
-const previewRequests = new Map<string, { source: string; promise: Promise<string | undefined> }>();
+type PreviewDemand = { signal?: AbortSignal; priority: () => number; size?: ImageSize };
+type PreviewSlot = {
+    source: string;
+    url?: string;
+    width?: number;
+    height?: number;
+    read?: Promise<void>;
+    pending?: Promise<void>;
+    users: Set<PreviewDemand>;
+};
+// 每个档位只有一个槽。换图、删除后旧异步任务即使晚到也不能覆盖新图。
+const previews = new Map<string, PreviewSlot>();
 const previewDeletes = new Map<string, Promise<void>>();
-const previewEpochs = new Map<string, number>();
-// 按 key 精确订阅：每个预览 key 独立维护版本号与监听集合，避免全局广播让所有图片节点一起重渲染
-const previewKeyVersions = new Map<string, number>();
-const previewKeyListeners = new Map<string, Set<() => void>>();
 const previewListeners = new Set<(key: string) => void>();
 const serverUrls = new Map<string, string>();
-// 队列项带优先级：可见节点当前档位优先于后台批量小档，避免 500 张图时视口内图片排在队尾
-const previewQueue: Array<{ run: () => void; priority: number; seq: number }> = [];
-let previewQueueSeq = 0;
-// 预览图长边上限调整（768 → 1536）后升版本，让旧缩略图重新生成为更清晰的一档
 const IMAGE_PREVIEW_VERSION = 2;
-// 主要任务是 @256 小档，单张编码很小；提高到 4 让 500 张图的过渡期尽快结束。
-const IMAGE_PREVIEW_CONCURRENCY = 4;
 let previewRevision = 0;
-let previewActive = 0;
-// 画布手势（平移/缩放/拖拽）期间暂停启动新的预览生成任务，手势结束后再统一排空队列
-let canvasGestureActive = false;
 export const USER_STORAGE_PROVIDER_KEY = "infinite-canvas:user_storage_provider";
 export const USER_WEBDAV_STORAGE_PROVIDER_KEY = "infinite-canvas:user_webdav_storage_provider";
 let storageConfigPromise: Promise<StorageConfig> | null = null;
@@ -95,12 +104,19 @@ let autoSyncOwner = "";
 type StoredImagePreview = {
     version: number;
     source: string;
-    blob?: Blob;
+    blob: Blob;
+    width?: number;
+    height?: number;
 };
 
 export function previewUrlFor(key: string, source?: string) {
-    const cached = previewUrls.get(key);
+    const cached = previews.get(key);
     return cached && (!source || cached.source === source) ? cached.url : undefined;
+}
+
+export function previewSizeFor(key: string, url: string) {
+    const slot = previews.get(key);
+    return slot?.url === url && slot.width && slot.height ? { width: slot.width, height: slot.height } : undefined;
 }
 
 export function subscribeImagePreviews(listener: (key: string) => void) {
@@ -110,85 +126,94 @@ export function subscribeImagePreviews(listener: (key: string) => void) {
     };
 }
 
-// 按 key 精确订阅：只有对应 key 的预览生成/失效时才通知该节点的订阅者
-export function subscribeImagePreview(key: string, listener: () => void): () => void {
-    let listeners = previewKeyListeners.get(key);
-    if (!listeners) {
-        listeners = new Set<() => void>();
-        previewKeyListeners.set(key, listeners);
-    }
-    const bucket = listeners;
-    bucket.add(listener);
-    return () => {
-        bucket.delete(listener);
-        if (!bucket.size && previewKeyListeners.get(key) === bucket) previewKeyListeners.delete(key);
-    };
-}
-
-// 返回某个 key 的预览版本号，供 useSyncExternalStore 作为快照；未产生过变化时为 0
-export function getImagePreviewVersion(key: string): number {
-    return previewKeyVersions.get(key) || 0;
-}
-
 export function getImagePreviewRevision() {
     return previewRevision;
 }
 
-// 手势门控：由画布在手势开始/结束时驱动，暂停或恢复预览生成任务
-export function setCanvasGestureActive(active: boolean) {
-    canvasGestureActive = active;
-    if (!active) drainPreviewQueue();
+function memoryOnlyPreview(url?: string, storageKey?: string) {
+    if (!url || url.startsWith("blob:")) return false;
+    return url.startsWith("data:") || url.startsWith("image:") || (url.length > 256 && /^[a-z\d+/=\s]+$/i.test(url)) || isComfyImageSource(storageKey) || isComfyImageSource(url);
 }
 
-export function isCanvasGestureActive() {
-    return canvasGestureActive;
+function publishPreview(key: string, slot: PreviewSlot, stored: StoredImagePreview) {
+    if (previews.get(key) !== slot) return;
+    slot.url = URL.createObjectURL(stored.blob);
+    slot.width = stored.width;
+    slot.height = stored.height;
+    notifyPreviewChange(key);
 }
 
-// 小档预览：左栏 40px 行缩略图等小图场景专用，key 加后缀与主档（1536）分开存取
-export const SMALL_IMAGE_PREVIEW_MAX_EDGE = 256;
-
-export function smallImagePreviewKey(key: string) {
-    return `${key}@256`;
-}
-
-/**
- * 这些源不会生成预览档位，调用方必须回退到原内容显示。
- * blob: 是同页可 fetch 的对象 URL，必须允许生成预览：本地导入的 4K 图也要走 LOD，
- * 否则 500 张导入图会一直显示 4K 原图，缩放/拖拽仍然卡顿。
- */
-export function skipsImagePreview(url?: string, storageKey?: string) {
-    const value = url?.trim() || "";
-    const lower = value.toLowerCase();
-    const isInline = lower.startsWith("data:") || lower.startsWith("image:") || (value.length > 256 && /^[a-z\d+/=\s]+$/i.test(value));
-    return isInline || isComfyImageSource(storageKey) || isComfyImageSource(url);
-}
-
-export async function ensureImagePreview(key: string, url?: string, storageKey?: string, source = storageKey || url || "", cachedOnly = false, maxEdge?: number, priority = 0): Promise<string | undefined> {
-    if (!key || !source) return undefined;
-    if (skipsImagePreview(url, storageKey)) {
-        await deleteImagePreviews([key]);
-        return undefined;
+function discardPreview(key: string) {
+    const slot = previews.get(key);
+    previews.delete(key);
+    if (slot?.url) {
+        URL.revokeObjectURL(slot.url);
+        notifyPreviewChange(key);
     }
+}
 
-    if (previewSources.get(key) !== source) {
-        previewEpochs.set(key, (previewEpochs.get(key) || 0) + 1);
-        previewRequests.delete(key);
+// 退出画布仅释放会话里的预览 URL；IndexedDB 的预览和原文件继续保留。
+export function releaseCanvasPreviews(projectId: string) {
+    const prefix = `canvas-node:${projectId}:`;
+    for (const key of previews.keys()) if (key.startsWith(prefix)) discardPreview(key);
+}
+
+export async function ensureImagePreview(key: string, url?: string, storageKey?: string, source = storageKey || url || "", cachedOnly = false, level = MAIN_LOD_LEVEL, demand: PreviewDemand = { priority: () => 0 }): Promise<string | undefined> {
+    if (!key || !source || demand.signal?.aborted) return;
+    // 内联数据和本地工作流地址不写磁盘缓存，也不把长串 base64 存成预览标识。
+    const persistent = !memoryOnlyPreview(url, storageKey);
+    if (!persistent && !key.startsWith("canvas-node:")) return;
+    const previous = previews.get(key);
+    if (previous && previous.source !== source) discardPreview(key);
+    const slot: PreviewSlot = previews.get(key) ?? { source, users: new Set() };
+    previews.set(key, slot);
+    const current = () => previews.get(key) === slot;
+    if (persistent && !slot.url) {
+        slot.read ??= (async () => {
+            await previewDeletes.get(key);
+            if (!current()) return;
+            const stored = await previewStore.getItem<StoredImagePreview>(key).catch(() => null);
+            if (stored?.version === IMAGE_PREVIEW_VERSION && stored.source === source && stored.blob instanceof Blob) publishPreview(key, slot, stored);
+        })();
+        await slot.read;
     }
-    previewSources.set(key, source);
-    const cached = previewUrls.get(key);
-    if (cached?.source === source) return cached.url;
-    if (cached) removeCachedPreview(key);
+    if (!current() || demand.signal?.aborted) return;
+    if (slot.url || cachedOnly) return slot.url;
 
-    const running = previewRequests.get(key);
-    if (running?.source === source) return running.promise;
-
-    const epoch = previewEpochs.get(key) || 0;
-    const promise = loadImagePreview(key, source, epoch, url, storageKey, cachedOnly, maxEdge, priority).catch(() => undefined);
-    previewRequests.set(key, { source, promise });
+    // 同一档位的侧栏和画布共享读取任务。任一方离开都不影响另一方。
+    slot.users.add(demand);
+    const priority = () => {
+        let best = Infinity;
+        if (current()) for (const user of slot.users) if (!user.signal?.aborted) best = Math.min(best, user.priority());
+        return best;
+    };
+    slot.pending ??= queueThumbnail({
+        source,
+        level,
+        priority,
+        size: demand.size,
+        load: async () => {
+            const resolved = url || await resolveImageUrl(storageKey);
+            if (!resolved) throw new Error("图片地址缺失");
+            const local = storageKey ? objectUrls.get(storageKey) : undefined;
+            if (local?.url === resolved) return local.blob;
+            const response = await fetch(getProxyUrl(resolved), { signal: AbortSignal.timeout(20000) });
+            if (!response.ok) throw new Error("图片读取失败");
+            return response.blob();
+        },
+    }).then((result) => {
+        const blob = result?.blobs.get(level);
+        if (!result || !blob || !current()) return;
+        const stored = { source, version: IMAGE_PREVIEW_VERSION, blob, width: result.width, height: result.height };
+        // 磁盘写入不阻塞显示；配额用尽仍可用本次预览。
+        publishPreview(key, slot, stored);
+        if (persistent) void previewStore.setItem(key, stored).catch(() => undefined);
+    }).finally(() => { slot.pending = undefined; });
     try {
-        return await promise;
+        await slot.pending;
+        return current() && !demand.signal?.aborted ? slot.url : undefined;
     } finally {
-        if (previewRequests.get(key)?.promise === promise) previewRequests.delete(key);
+        slot.users.delete(demand);
     }
 }
 
@@ -200,14 +225,7 @@ export async function deleteImagePreviews(keys: Iterable<string>) {
         if (key.startsWith("canvas-node:") && !key.includes("@")) allLodKeys(key).forEach((lodKey) => expanded.add(lodKey));
     });
     const uniqueKeys = Array.from(expanded);
-    // 记录确实变化过的 key，删除完成后按 key 精确通知，避免只广播一次让部分订阅者漏更新
-    const changedKeys: string[] = [];
-    uniqueKeys.forEach((key) => {
-        previewEpochs.set(key, (previewEpochs.get(key) || 0) + 1);
-        previewRequests.delete(key);
-        previewSources.delete(key);
-        if (removeCachedPreview(key, false)) changedKeys.push(key);
-    });
+    uniqueKeys.forEach(discardPreview);
     await Promise.all(
         uniqueKeys.map((key) => {
             const removal = (previewDeletes.get(key) || Promise.resolve())
@@ -219,99 +237,11 @@ export async function deleteImagePreviews(keys: Iterable<string>) {
             });
         }),
     );
-    changedKeys.forEach((key) => notifyPreviewChange(key));
 }
 
 export async function deleteUnusedImagePreviews(prefix: string, usedKeys: ReadonlySet<string>) {
     const keys = await previewStore.keys().catch(() => []);
     await deleteImagePreviews(keys.filter((key) => key.startsWith(prefix) && !usedKeys.has(key)));
-}
-
-async function loadImagePreview(key: string, source: string, epoch: number, url?: string, storageKey?: string, cachedOnly = false, maxEdge?: number, priority = 0) {
-    const isCurrent = () => previewSources.get(key) === source && previewEpochs.get(key) === epoch;
-    await previewDeletes.get(key);
-    if (!isCurrent()) return undefined;
-
-    const stored = await previewStore.getItem<StoredImagePreview>(key).catch(() => null);
-    if (!isCurrent()) return undefined;
-
-    if (stored?.version === IMAGE_PREVIEW_VERSION && stored.source === source) {
-        return stored.blob ? cacheImagePreview(key, source, stored.blob) : undefined;
-    }
-    if (stored) await previewStore.removeItem(key).catch(() => undefined);
-    if (cachedOnly) return undefined;
-
-    return queueImagePreview(async () => {
-        if (!isCurrent()) return undefined;
-
-        const resolvedUrl = url || (storageKey ? await resolveImageUrl(storageKey, "") : "");
-        if (!resolvedUrl || skipsImagePreview(resolvedUrl, storageKey) || !isCurrent()) return undefined;
-
-        const response = await fetch(getProxyUrl(resolvedUrl));
-        if (!response.ok || !isCurrent()) return undefined;
-        const blob = await response.blob();
-        const preview = await createImageThumbnail(blob, maxEdge);
-        if (!isCurrent()) return undefined;
-
-        await previewStore.setItem<StoredImagePreview>(key, {
-            version: IMAGE_PREVIEW_VERSION,
-            source,
-            blob: preview,
-        });
-        if (!isCurrent()) return undefined;
-        return preview ? cacheImagePreview(key, source, preview) : undefined;
-    }, priority);
-}
-
-// 预览生成（4K 解码 + 缩放 + WebP 编码）分批推进，手势期间整体停摆。
-// 不用 requestIdleCallback：用户持续拖拽/缩放时 idle 会长期被饿死，
-// 500 张图的小档就永远生成不完，画布会一直停在占位状态。
-let previewDrainScheduled = false;
-function drainPreviewQueue() {
-    if (canvasGestureActive || previewDrainScheduled) return;
-    if (!previewQueue.length || previewActive >= IMAGE_PREVIEW_CONCURRENCY) return;
-    previewDrainScheduled = true;
-    const start = () => {
-        previewDrainScheduled = false;
-        if (canvasGestureActive) return;
-        while (previewActive < IMAGE_PREVIEW_CONCURRENCY && previewQueue.length) {
-            // 优先级小的先执行；同优先级按入队顺序，避免视口内图片被后台小档淹没
-            let index = 0;
-            for (let i = 1; i < previewQueue.length; i += 1) {
-                const item = previewQueue[i];
-                const best = previewQueue[index];
-                if (item.priority < best.priority || (item.priority === best.priority && item.seq < best.seq)) index = i;
-            }
-            previewQueue.splice(index, 1)[0].run();
-        }
-        if (previewQueue.length) drainPreviewQueue();
-    };
-    // 每 12ms 才调度一批，启动开销极小；真正的解码/编码在异步任务里，不会阻塞交互帧。
-    setTimeout(start, 12);
-}
-
-function queueImagePreview<T>(task: () => Promise<T>, priority = 0) {
-    return new Promise<T>((resolve, reject) => {
-        const run = () => {
-            previewActive += 1;
-            void task()
-                .then(resolve, reject)
-                .finally(() => {
-                    previewActive -= 1;
-                    drainPreviewQueue();
-                });
-        };
-        // 任务一律先入队，由 drainPreviewQueue 依据优先级、手势状态与并行上限决定是否启动
-        previewQueue.push({ run, priority, seq: previewQueueSeq++ });
-        drainPreviewQueue();
-    });
-}
-
-function isLocalImageSource(source?: string) {
-    const value = source?.trim();
-    if (!value) return false;
-    const lower = value.toLowerCase();
-    return lower.startsWith("data:") || lower.startsWith("blob:") || lower.startsWith("image:") || (value.length > 256 && /^[a-z\d+/=\s]+$/i.test(value));
 }
 
 function isComfyImageSource(source?: string) {
@@ -326,30 +256,8 @@ function isComfyImageSource(source?: string) {
     }
 }
 
-function cacheImagePreview(key: string, source: string, blob: Blob) {
-    if (previewSources.get(key) !== source) return undefined;
-    const cached = previewUrls.get(key);
-    if (cached?.source === source) return cached.url;
-    if (cached) URL.revokeObjectURL(cached.url);
-    const url = URL.createObjectURL(blob);
-    previewUrls.set(key, { source, url });
-    notifyPreviewChange(key);
-    return url;
-}
-
-function removeCachedPreview(key: string, notify = true) {
-    const cached = previewUrls.get(key);
-    if (!cached) return false;
-    URL.revokeObjectURL(cached.url);
-    previewUrls.delete(key);
-    if (notify) notifyPreviewChange(key);
-    return true;
-}
-
 function notifyPreviewChange(key: string) {
     previewRevision += 1;
-    previewKeyVersions.set(key, (previewKeyVersions.get(key) || 0) + 1);
-    previewKeyListeners.get(key)?.forEach((listener) => listener());
     previewListeners.forEach((listener) => listener(key));
 }
 
@@ -482,8 +390,7 @@ export async function uploadImage(input: string | Blob, options: UploadImageOpti
     }
     const storageKey = `image:${nanoid()}`;
     await store.setItem(storageKey, blob);
-    const urlObj = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, urlObj);
+    const urlObj = rememberImageBlob(storageKey, blob);
     const meta = await readImageMeta(urlObj);
     return { url: urlObj, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
 }
@@ -561,16 +468,14 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
 }
 
 async function resolveLocalImageUrl(storageKey: string) {
-    const cached = objectUrls.get(storageKey);
+    const cached = cachedImageUrl(storageKey);
     if (cached) return cached;
     let request = objectUrlRequests.get(storageKey);
     if (!request) {
         request = (async () => {
             const blob = await store.getItem<Blob>(storageKey);
             if (!blob) return "";
-            const url = URL.createObjectURL(blob);
-            objectUrls.set(storageKey, url);
-            return url;
+            return rememberImageBlob(storageKey, blob);
         })();
         objectUrlRequests.set(storageKey, request);
         request.finally(() => objectUrlRequests.delete(storageKey)).catch(() => undefined);
@@ -641,8 +546,7 @@ async function uploadWebDAVImageDirect(blob: Blob, filename: string, provider: U
 
 async function cacheAnonymousImage(uploaded: UploadedImage, blob: Blob) {
     await store.setItem(uploaded.storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(uploaded.storageKey, url);
+    const url = rememberImageBlob(uploaded.storageKey, blob);
     if (uploaded.storageKey.startsWith("server:") && uploaded.url && !uploaded.url.includes("direct=1")) serverUrls.set(uploaded.storageKey.slice("server:".length), uploaded.url);
     const meta = await readImageMeta(url);
     return { ...uploaded, url, width: uploaded.width || meta.width, height: uploaded.height || meta.height, mimeType: uploaded.mimeType || blob.type || meta.mimeType, bytes: uploaded.bytes || blob.size };
@@ -669,9 +573,7 @@ export async function getImageBlob(storageKey: string) {
 
 export async function setImageBlob(storageKey: string, blob: Blob) {
     await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    return rememberImageBlob(storageKey, blob);
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }) {
@@ -724,7 +626,7 @@ export async function deleteStoredImages(keys: Iterable<string>, ownerToken?: st
                 await deleteServerImage(key);
                 return;
             }
-            const url = objectUrls.get(key);
+            const url = cachedImageUrl(key);
             if (url) URL.revokeObjectURL(url);
             objectUrls.delete(key);
             await store.removeItem(key);
@@ -872,7 +774,7 @@ async function deleteServerImage(storageKey: string) {
         const direct = await import("@/services/webdav-direct-storage");
         if (await direct.deletePersistedDirectWebDAV(provider, storageKey)) {
             clearAutoSyncCache(storageKey);
-            const url = objectUrls.get(storageKey);
+            const url = cachedImageUrl(storageKey);
             if (url) URL.revokeObjectURL(url);
             objectUrls.delete(storageKey);
             await store.removeItem(storageKey);
@@ -883,7 +785,7 @@ async function deleteServerImage(storageKey: string) {
         if (!provider) return;
         await deleteAnonymousStorageFile(id, toProviderPayload(provider));
         clearAutoSyncCache(storageKey);
-        const url = objectUrls.get(storageKey);
+        const url = cachedImageUrl(storageKey);
         if (url) URL.revokeObjectURL(url);
         objectUrls.delete(storageKey);
         await store.removeItem(storageKey);

@@ -44,6 +44,11 @@ function CanvasPageContent() {
     return <CanvasProjectsList />;
 }
 
+// 指针进入项目区或键盘聚焦时提前取编辑器代码，不挂载画布，也不读任何原图。
+function prepareEditor() {
+    void import("./[id]/canvas-client-page").catch(() => undefined);
+}
+
 function CanvasProjectsList() {
     const { message } = App.useApp();
     const router = useRouter();
@@ -121,7 +126,7 @@ function CanvasProjectsList() {
                 {!hydrated ? (
                     <section className="flex min-h-[360px] items-center justify-center border-y border-stone-200 text-sm text-stone-500 dark:text-stone-400 dark:border-stone-800">正在加载画布...</section>
                 ) : projects.length ? (
-                    <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+                    <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3" onPointerEnter={prepareEditor} onFocus={prepareEditor}>
                         {projects.map((project) => (
                             <CanvasProjectCard key={project.id} project={project} />
                         ))}

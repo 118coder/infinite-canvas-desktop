@@ -35,6 +35,9 @@ export function queryNodeSpatialIndex(index: NodeSpatialIndex, rect: WorldRect, 
     const x1 = Math.floor(rect.right / index.cell);
     const y0 = Math.floor(rect.top / index.cell);
     const y1 = Math.floor(rect.bottom / index.cell);
+    const intersects = (node: CanvasNodeData) => node.position.x + node.width > rect.left && node.position.x < rect.right && node.position.y + node.height > rect.top && node.position.y < rect.bottom;
+    // 5% 缩放时视口可能跨过上万个空网格；少量节点直接判断边界更省，顺序不变。
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) >= ordered.length) return ordered.filter(intersects);
     const candidates = new Set<CanvasNodeData>();
     for (let cx = x0; cx <= x1; cx += 1) {
         for (let cy = y0; cy <= y1; cy += 1) {
@@ -42,7 +45,7 @@ export function queryNodeSpatialIndex(index: NodeSpatialIndex, rect: WorldRect, 
             if (bucket) bucket.forEach((node) => candidates.add(node));
         }
     }
-    return ordered.filter((node) => candidates.has(node) && node.position.x + node.width > rect.left && node.position.x < rect.right && node.position.y + node.height > rect.top && node.position.y < rect.bottom);
+    return ordered.filter((node) => candidates.has(node) && intersects(node));
 }
 
 /** 屏幕像素边距换算成世界边距：放大时不会裁剪过多、缩小时不会裁剪过少。 */

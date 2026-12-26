@@ -29,6 +29,7 @@
 
 - [待测试](progress/pending-test.md)
 - [TODO](progress/todo.md)
+- [交接：百张 8K 图片的打开、解码与缩放实测](progress/handoff-canvas-8k.md)
 - [交接：v0.10.0 画布性能 / 视觉连续性 / 检查更新](progress/handoff-canvas-optimization.md)
 
 ## 说明

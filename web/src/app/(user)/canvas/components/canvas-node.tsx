@@ -1,19 +1,19 @@
 "use client";
 
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import dynamic from "next/dynamic";
 import { ChevronRight, Image as ImageIcon, Maximize2, Music2, Pause, Play, RefreshCw, Star, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { lodFallbackKeys, lodKeyFor, pickLodLevel, requiredLodLongEdge } from "@/lib/image-thumbnail";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
-import { ensureImagePreview, getImagePreviewVersion, previewUrlFor, resolveImageUrl, skipsImagePreview, subscribeImagePreview } from "@/services/image-storage";
+import { previewSizeFor, resolveImageUrl } from "@/services/image-storage";
 import { repairMissingMedia, resolveRepairedProjects } from "@/services/data-package";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
 import { CanvasErrorBoundary } from "./canvas-error-boundary";
-import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
+import { viewportStore } from "../stores/use-viewport-store";
+import { nodePreview, useCanvasPreview } from "../use-canvas-preview";
 import { CanvasNodeType, type CanvasNodeData, type Position } from "../types";
 import { isCanvasImageNodeType } from "../utils/canvas-panorama";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
@@ -24,7 +24,7 @@ const CanvasPanoramaViewer = dynamic(() => import("./canvas-panorama-viewer"), {
 
 type CanvasNodeProps = {
     data: CanvasNodeData;
-    scale: number;
+    imageLevel: number;
     isSelected: boolean;
     isRelated: boolean;
     isFocusRelated: boolean;
@@ -64,7 +64,7 @@ type CanvasNodeProps = {
 
 type NodeContentRendererProps = {
     node: CanvasNodeData;
-    scale: number;
+    imageLevel: number;
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
     isSelected: boolean;
     isEditingContent: boolean;
@@ -89,7 +89,7 @@ type NodeContentRendererProps = {
 
 export const CanvasNode = React.memo(function CanvasNode({
     data,
-    scale,
+    imageLevel,
     isSelected,
     isRelated,
     isFocusRelated,
@@ -232,6 +232,7 @@ export const CanvasNode = React.memo(function CanvasNode({
         (event: MouseEvent) => {
             if (!resizeRef.current.isResizing) return;
 
+            const scale = viewportStore.getLive().k;
             const dx = (event.clientX - resizeRef.current.startX) / scale;
             const dy = (event.clientY - resizeRef.current.startY) / scale;
             const minWidth = 220;
@@ -278,7 +279,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 });
             }
         },
-        [data.id, onResize, scale],
+        [data.id, onResize],
     );
     const handleResizeUp = useCallback(() => {
         resizeRef.current.isResizing = false;
@@ -439,7 +440,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     {!isGroup ? (
                         <NodeContent
                             node={data}
-                            scale={scale}
+                            imageLevel={imageLevel}
                             theme={theme}
                             isSelected={isSelected}
                             now={now}
@@ -488,7 +489,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 </>
             ) : null}
 
-            {!lightweight && !referenceSelectionState && showPanel && !isGroup && renderPanel ? <div className={"absolute left-1/2 top-full z-[70] max-w-[calc(100vw-24px)] -translate-x-1/2 pt-4 " + (isCanvasImageNodeType(data.type) || data.type === CanvasNodeType.Video || data.type === CanvasNodeType.Audio ? "w-[682px]" : "w-[500px]")} style={{ transform: "scale(var(--canvas-inverse-scale))", transformOrigin: "top center" }}>{renderPanel(data)}</div> : null}
+            {!lightweight && !referenceSelectionState && showPanel && !isGroup && renderPanel ? <div ref={viewportStore.keepScreenSize} className={"absolute left-1/2 top-full z-[70] max-w-[calc(100vw-24px)] -translate-x-1/2 pt-4 " + (isCanvasImageNodeType(data.type) || data.type === CanvasNodeType.Video || data.type === CanvasNodeType.Audio ? "w-[682px]" : "w-[500px]")} style={{ transform: "scale(var(--canvas-inverse-scale))", transformOrigin: "top center" }}>{renderPanel(data)}</div> : null}
         </div>
     );
 }, areCanvasNodePropsEqual);
@@ -499,7 +500,7 @@ export const CanvasNode = React.memo(function CanvasNode({
 function areCanvasNodePropsEqual(prev: CanvasNodeProps, next: CanvasNodeProps) {
     if (prev.data !== next.data) return false;
     if (prev.showPanel || next.showPanel) return false;
-    if (prev.scale !== next.scale) return false;
+    if (prev.imageLevel !== next.imageLevel) return false;
     if (prev.lightweight !== next.lightweight) return false;
     if (prev.isSelected !== next.isSelected) return false;
     if (prev.isRelated !== next.isRelated) return false;
@@ -673,7 +674,10 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
 function ImageNodeContent(props: NodeContentRendererProps) {
     // 有 storageKey 但没有可用地址：说明图片本体还在本地（或缺失），走自愈/缺失提示，
     // 不能直接落到"空图片节点"——那会让用户以为导入把图片弄丢了。
-    if (!props.node.metadata?.content && props.node.metadata?.storageKey) return <RecoveringImageContent {...props} />;
+    if (!props.node.metadata?.content && props.node.metadata?.storageKey) {
+        // 统一恢复期间由预览队列限流读取本地图片，不从每个节点并发重试远端原文件。
+        return React.use(RestoringCanvasMedia) ? <ImageContent {...props} /> : <RecoveringImageContent {...props} />;
+    }
     if (!props.node.metadata?.content && props.isBatchRoot) {
         const content =
             props.node.metadata?.status === "loading" ? (
@@ -691,20 +695,7 @@ function ImageNodeContent(props: NodeContentRendererProps) {
     }
     if (!props.node.metadata?.content) return <EmptyImageContent {...props} />;
 
-    return (
-        <ImageContent
-            node={props.node}
-            scale={props.scale}
-            isBatchRoot={props.isBatchRoot}
-            batchCount={props.batchCount}
-            batchExpanded={props.batchExpanded}
-            batchOpening={props.batchOpening}
-            batchRecovering={props.batchRecovering}
-            onToggleBatch={props.onToggleBatch}
-            onSetBatchPrimary={props.onSetBatchPrimary}
-            onResize={props.onResize}
-        />
-    );
+    return <ImageContent {...props} />;
 }
 
 function PanoramaNodeContent(props: NodeContentRendererProps) {
@@ -715,7 +706,7 @@ function PanoramaNodeContent(props: NodeContentRendererProps) {
     return (
         <ImageContent
             node={props.node}
-            scale={props.scale}
+            imageLevel={props.imageLevel}
             isBatchRoot={props.isBatchRoot}
             batchCount={props.batchCount}
             batchExpanded={props.batchExpanded}
@@ -830,6 +821,8 @@ function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
     );
 }
 
+export const RestoringCanvasMedia = React.createContext(false);
+
 function RecoveringImageContent(props: NodeContentRendererProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const storageKey = props.node.metadata?.storageKey || "";
@@ -925,7 +918,7 @@ function RecoveringImageContent(props: NodeContentRendererProps) {
 
 function ImageContent({
     node,
-    scale,
+    imageLevel,
     isBatchRoot,
     batchCount,
     batchExpanded,
@@ -937,7 +930,7 @@ function ImageContent({
     media,
 }: {
     node: CanvasNodeData;
-    scale: number;
+    imageLevel: number;
     isBatchRoot: boolean;
     batchCount: number;
     batchExpanded: boolean;
@@ -949,67 +942,10 @@ function ImageContent({
     media?: ReactNode;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const projectId = useCanvasUiStore((state) => state.openProjectId) || "";
     const isBatchChild = Boolean(node.metadata?.batchRootId);
-    const content = node.metadata?.content || "";
-    const storageKey = node.metadata?.storageKey;
-    const baseKey = `canvas-node:${projectId}:${node.id}`;
-    const previewSource = `${node.metadata?.primaryImageId || ""}:${node.metadata?.imageTaskResultId || ""}:${storageKey || content}`;
-    // blob/data/base64/comfy 源不会生成预览，只有这类源才允许在画布里直接使用原图。
-    const isLocalSource = !content || skipsImagePreview(content, storageKey);
-
-    // 按屏幕实际像素需求离散选档。放大到最高档仍不足时拉伸 @2048，绝不回退 4K 原图。
-    const targetLevel = pickLodLevel(requiredLodLongEdge(node.width, node.height, scale));
-    const targetKey = lodKeyFor(baseKey, targetLevel);
-    const fallbackToken = `${baseKey}|${targetLevel}`;
-    // 订阅目标档及其以下所有档位，任一档位就绪就立即渐进显示；不再订阅全局 revision。
-    const fallbackKeys = useMemo(() => lodFallbackKeys(baseKey, targetLevel), [fallbackToken]);
-    const subscribePreview = useCallback(
-        (onStoreChange: () => void) => {
-            const offs = fallbackKeys.map((key) => subscribeImagePreview(key, onStoreChange));
-            return () => offs.forEach((off) => off());
-        },
-        [fallbackToken],
-    );
-    const getPreviewSnapshot = useCallback(
-        () => fallbackKeys.reduce((sum, key) => sum + getImagePreviewVersion(key), 0),
-        [fallbackToken],
-    );
-    useSyncExternalStore(subscribePreview, getPreviewSnapshot, getPreviewSnapshot);
-
-    // 只补当前目标档位；低档由后台统一预生成任务负责，ensureImagePreview 自带 key 去重。
-    useEffect(() => {
-        if (!content || isLocalSource) return;
-        if (previewUrlFor(targetKey, previewSource)) return;
-        // 当前视口里的节点请求用最高优先级，插到后台批量 @256 任务前面
-        void ensureImagePreview(targetKey, content, storageKey, previewSource, false, targetLevel, 0).catch(() => undefined);
-    }, [content, isLocalSource, targetKey, targetLevel, previewSource, storageKey]);
-
-    // 从目标档一路回退到 @256。换档时先把新位图预解码再替换 <img src>，
-    // 否则 src 一变浏览器会先清空图像再解码，那一帧就是用户看到的闪烁。
-    const cachedPreview = fallbackKeys.map((key) => previewUrlFor(key, previewSource)).find((url) => Boolean(url)) || "";
-    // 任何档位都未就绪时先显示原内容，避免 src 为空出现一次空白帧；
-    // 后台小档生成完成后会预解码再平滑替换。
-    const targetSrc = cachedPreview || content;
-    const [displaySrc, setDisplaySrc] = useState(() => targetSrc);
-    useEffect(() => {
-        if (!targetSrc || targetSrc === displaySrc) return;
-        let cancelled = false;
-        const image = new Image();
-        image.decoding = "async";
-        image.src = targetSrc;
-        const apply = () => {
-            if (!cancelled) setDisplaySrc(targetSrc);
-        };
-        if (typeof image.decode === "function") void image.decode().then(apply, apply);
-        else {
-            image.onload = apply;
-            image.onerror = apply;
-        }
-        return () => { cancelled = true; };
-    }, [targetSrc, displaySrc]);
-    // 目标档位暂缺时继续显示上一张图，不切回占位色。
-    const imageSource = displaySrc || targetSrc;
+    const content = node.metadata?.content;
+    const preview = useCanvasPreview(media ? { nodeId: node.id } : nodePreview(node), imageLevel, node);
+    const imageSource = preview?.url;
 
     return (
         <BatchFrame batchCount={isBatchRoot ? batchCount : 0} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} onToggleBatch={onToggleBatch}>
@@ -1023,13 +959,18 @@ function ImageContent({
                             decoding="async"
                             onLoad={(event) => {
                                 const image = event.currentTarget;
-                                if (imageSource === content && image.currentSrc === image.src) onResize?.(node.id, image.naturalWidth, image.naturalHeight, undefined, node);
+                                if (!preview || image.currentSrc !== image.src || !node.metadata?.clientTaskId) return;
+                                // 不能拿缩略图像素当作原图尺寸。新预览在后台解码时已取得真实尺寸。
+                                const size = imageSource === content ? { width: image.naturalWidth, height: image.naturalHeight } : previewSizeFor(preview.key, imageSource);
+                                if (size) onResize?.(node.id, size.width, size.height, undefined, node);
                             }}
                             onDragStart={(event) => event.preventDefault()}
                             className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
                         />
                     ) : (
-                        <div className="h-full w-full rounded-3xl" style={{ background: theme.node.fill }} />
+                        <div className="grid h-full w-full place-items-center rounded-3xl" style={{ background: theme.node.fill, color: theme.node.placeholder }}>
+                            {preview ? <span className="text-sm">图片加载失败</span> : <ImageIcon className="size-8 opacity-30" aria-label="正在加载图片" />}
+                        </div>
                     )
                 )}
             </div>

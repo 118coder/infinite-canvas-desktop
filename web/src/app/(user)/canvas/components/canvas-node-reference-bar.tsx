@@ -1,13 +1,11 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
 import { FileText, Image as ImageIcon, Music2, Plus, Video, X } from "lucide-react";
 import { Popover } from "antd";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
+import { useCanvasPreview } from "../use-canvas-preview";
 import { buildAllCanvasResourceReferences, type CanvasResourceReference } from "../utils/canvas-resource-references";
 import type { CanvasNodeData } from "../types";
 
@@ -29,7 +27,6 @@ export function CanvasNodeReferenceBar({
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const references = providedReferences?.length ? providedReferences : buildAllCanvasResourceReferences(connectedNodes);
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision, getImagePreviewRevision);
     return (
         <div className="mb-2">
             <div className="mb-1.5 text-[11px] font-medium" style={{ color: theme.node.muted }}>参考内容</div>
@@ -45,10 +42,10 @@ export function CanvasNodeReferenceBar({
 
 function ReferenceItem({ reference, onInsert, onRemove }: { reference: CanvasResourceReference; onInsert: () => void; onRemove: () => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const projectId = useCanvasUiStore((state) => state.openProjectId) || "";
+    const thumbnail = useCanvasPreview(reference.kind === "image" ? reference : { nodeId: reference.nodeId });
     const Icon = reference.kind === "image" ? ImageIcon : reference.kind === "video" ? Video : reference.kind === "audio" ? Music2 : FileText;
     const isMedia = reference.kind === "image" || reference.kind === "video";
-    const previewUrl = reference.kind === "image" ? previewUrlFor(`canvas-node:${projectId}:${reference.nodeId}`, reference.previewSource) || reference.previewUrl : reference.previewUrl;
+    const previewUrl = reference.kind === "image" ? thumbnail?.url : reference.previewUrl;
     return (
         <Popover placement="topLeft" mouseEnterDelay={0.15} content={<ReferencePreview reference={reference} previewUrl={previewUrl} />} arrow={!isMedia} destroyOnHidden={reference.kind === "video"} styles={isMedia ? { container: { padding: 0, background: "transparent", boxShadow: "none" } } : undefined}>
             <button

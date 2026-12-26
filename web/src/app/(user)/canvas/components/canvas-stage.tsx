@@ -1,10 +1,12 @@
 "use client";
 
-import { useMemo, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import { ActiveConnectionPath, ConnectionPath } from "./canvas-connections";
-import { useCommittedScale, useCullKey, viewportStore } from "../stores/use-viewport-store";
+import { pickLodLevel, requiredLodLongEdge, SMALL_LOD_LEVEL } from "@/lib/image-thumbnail";
+import { isCanvasImageNodeType } from "../utils/canvas-panorama";
+import { useCommittedViewport, useCullKey, viewportStore } from "../stores/use-viewport-store";
 import { isHiddenBatchChildFast, isHiddenBatchEndpointFast } from "../utils/canvas-batch-visibility";
 import { isHiddenConnectionEndpointFast, isNodeHiddenFast } from "../utils/canvas-hidden-nodes";
 import { buildNodeSpatialIndex, queryNodeSpatialIndex, rectsIntersect, viewportWorldRect, type WorldRect } from "../utils/canvas-spatial-index";
@@ -30,7 +32,7 @@ type CanvasStageProps = {
     hiddenNodeIds: ReadonlySet<string>;
     onSelectConnection: (connectionId: string) => void;
     onConnectionContextMenu: (event: ReactMouseEvent<SVGPathElement>, connectionId: string) => void;
-    renderNode: (node: CanvasNodeData, scale: number, lightweight: boolean) => ReactNode;
+    renderNode: (node: CanvasNodeData, imageLevel: number, lightweight: boolean) => ReactNode;
     children?: ReactNode;
 };
 
@@ -45,7 +47,9 @@ const LIGHTWEIGHT_EXIT_SCALE = 0.55;
  */
 export function CanvasStage({ nodes, connections, nodeById, theme, screenWidth, screenHeight, selectedConnectionId, relatedConnectionIds, connectingParams, mouseWorld, connectionTargetNodeId, selectionBox, collapsingBatchIds, hiddenNodeIds, onSelectConnection, onConnectionContextMenu, renderNode, children }: CanvasStageProps) {
     const cullKey = useCullKey();
-    const scale = useCommittedScale();
+    const viewport = useCommittedViewport();
+    const scale = viewport.k;
+    const previousImages = useRef(new Map<string, { level: number; lightweight: boolean }>());
     const lightweightRef = useRef(false);
     const index = useMemo(() => buildNodeSpatialIndex(nodes), [nodes]);
 
@@ -58,15 +62,30 @@ export function CanvasStage({ nodes, connections, nodeById, theme, screenWidth, 
     }, [index, nodes, nodeById, collapsingBatchIds, hiddenNodeIds, cullKey, scale, screenWidth, screenHeight]);
 
     const { normalPath, hitConnections, activeConnections } = useMemo(() => collectConnections({ connections, nodeById, rect, selectedConnectionId, relatedConnectionIds, hiddenNodeIds }), [connections, nodeById, rect, selectedConnectionId, relatedConnectionIds, hiddenNodeIds]);
-    // 用 live 缩放判定，缩放手势跨过阈值时立即切到瓦片，不会在手势中继续挂载完整节点；
-    // 平移时 k 不变，判定保持稳定。传给节点的 scale 仍是 committed 值，避免手势中反复换档解码。
-    // 手势期间冻结节点形态：跨过阈值也不在拖拽/缩放途中增删装饰元素，
-    // 等手势结束的 commit 再一次性切换，避免画面出现"刷新"感。
-    if (!viewportStore.isGestureActive()) {
-        const liveScale = viewportStore.getLive().k;
-        lightweightRef.current = lightweightRef.current ? liveScale < LIGHTWEIGHT_EXIT_SCALE : liveScale < LIGHTWEIGHT_ENTER_SCALE;
-    }
-    const lightweight = lightweightRef.current;
+    // 已显示的节点手势中保持形态。快速缩小新增的节点直接用轻量态，不先挂一遍全套工具。
+    const lightweight = lightweightRef.current ? scale < LIGHTWEIGHT_EXIT_SCALE : scale < LIGHTWEIGHT_ENTER_SCALE;
+    const images = useMemo(() => {
+        const next = new Map<string, { level: number; lightweight: boolean }>();
+        const inView = viewportWorldRect(viewport, screenWidth, screenHeight, 0);
+        const moving = viewportStore.isGestureActive();
+        for (const node of visibleNodes) {
+            if (!isCanvasImageNodeType(node.type)) continue;
+            const previous = previousImages.current.get(node.id);
+            if (moving) {
+                next.set(node.id, previous ?? { level: SMALL_LOD_LEVEL, lightweight: lightweight || viewportStore.getLive().k < LIGHTWEIGHT_ENTER_SCALE });
+                continue;
+            }
+            const { x, y } = node.position;
+            const padded = x >= inView.right || x + node.width <= inView.left || y >= inView.bottom || y + node.height <= inView.top;
+            const edge = requiredLodLongEdge(node.width, node.height, viewport.k);
+            next.set(node.id, { level: padded ? SMALL_LOD_LEVEL : pickLodLevel(edge, previous?.level), lightweight });
+        }
+        return next;
+    }, [visibleNodes, viewport, screenWidth, screenHeight, lightweight]);
+    useLayoutEffect(() => {
+        previousImages.current = images;
+        lightweightRef.current = lightweight;
+    }, [images, lightweight]);
 
     return (
         <>
@@ -111,7 +130,10 @@ export function CanvasStage({ nodes, connections, nodeById, theme, screenWidth, 
                 {connectingParams ? <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} target={connectionTargetNodeId ? nodeById.get(connectionTargetNodeId) : undefined} /> : null}
             </svg>
 
-            {visibleNodes.map((node) => renderNode(node, scale, lightweight))}
+            {visibleNodes.map((node) => {
+                const image = images.get(node.id);
+                return renderNode(node, image?.level ?? SMALL_LOD_LEVEL, image?.lightweight ?? lightweight);
+            })}
 
             {selectionBox ? (
                 <svg
